@@ -127,7 +127,8 @@ With a saved external monitor connected, the interactive watcher checks that the
 same monitor is enabled and actively driven immediately before disabling the
 built-in. Automatic writes are coordinated with the scheduled guard. After an
 off request the watcher verifies the resulting layout and starts recovery if
-the target disappeared during the change.
+the target disappeared during the change. If the command reports an error
+after applying the change, the watcher checks both screens in a fresh process.
 
 A burst of display notifications triggers a single evaluation. An external
 loss takes priority over automatic off. The built-in panel's own disable
@@ -167,6 +168,11 @@ link to the saved monitor. If the link cannot confirm it, it retries the list
 once before choosing recovery. A confirmed loss of the last target or an empty
 online screen list can start recovery immediately. A display-asleep built-in
 still counts as online during an ordinary idle check.
+
+Restoring the built-in retires the previously verified physical link. A
+reconnected monitor can acquire a new registry entry as its link trains.
+If macOS still drives that same screen, the guard briefly waits for the new
+entry before acting on the missing old one.
 
 The guard records an outstanding internal recovery before attempting to
 enable the panel. A fresh process must see the built-in active before the

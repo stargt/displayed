@@ -660,7 +660,7 @@ fn require_graphics_session() -> AppResult<()> {
 #[derive(Debug, PartialEq, Eq)]
 struct DisplayActivity {
     layout: Vec<(CGDirectDisplayID, bool)>,
-    links: Option<Vec<(u64, u32)>>,
+    links: Option<Vec<physical_link::ActivityHint>>,
     wake_pending: bool,
     wake_hold: bool,
 }
@@ -679,14 +679,14 @@ impl DisplayActivity {
         ui.displays
             .iter()
             .any(|d| d.is_internal() && d.is_enabled())
-            && self.links.iter().flatten().any(|(_, serial)| {
+            && self.links.iter().flatten().any(|link| {
                 targets
                     .iter()
-                    .any(|t| hardware_serial(t.serial_id.as_deref()) == Some(*serial))
+                    .any(|t| hardware_serial(t.serial_id.as_deref()) == Some(link.serial))
                     && !ui.displays.iter().any(|d| {
                         !d.remembered_absent
                             && d.is_enabled()
-                            && hardware_serial(d.serial_id.as_deref()) == Some(*serial)
+                            && hardware_serial(d.serial_id.as_deref()) == Some(link.serial)
                     })
             })
     }
@@ -1129,11 +1129,20 @@ fn hardware_serial(text: Option<&str>) -> Option<u32> {
         .filter(|n| *n != 0 && *n != u32::MAX)
 }
 
-fn newly_connected(display: &Display, previous: &[(u64, u32)], current: &[(u64, u32)]) -> bool {
+fn newly_connected(
+    display: &Display,
+    previous: &[physical_link::ActivityHint],
+    current: &[physical_link::ActivityHint],
+) -> bool {
     hardware_serial(display.serial_id.as_deref()).is_some_and(|serial| {
-        current
-            .iter()
-            .any(|link| link.1 == serial && !previous.contains(link))
+        // Training makes a connected link usable, but only a new identity can
+        // clear evidence of an actual removal for this contextual display ID.
+        current.iter().any(|link| {
+            link.serial == serial
+                && !previous
+                    .iter()
+                    .any(|old| old.entry == link.entry && old.serial == serial)
+        })
     })
 }
 
@@ -2574,6 +2583,7 @@ fn restore_internal_only_safety(mode: ActionMode, verbose: bool, attempts: u32) 
         return perform_verified_internal_restore(mode, verbose, attempts);
     }
     let recover = || {
+        periodic_guard::forget_pre_restore_link();
         automatic_off::invalidate_pending_off();
         perform_verified_internal_restore(mode, verbose, attempts)
     };
@@ -5859,11 +5869,19 @@ displayplacer "id:ABC enabled:true"
         }
     }
 
+    fn link_hint(entry: u64, serial: u32, trained: bool) -> physical_link::ActivityHint {
+        physical_link::ActivityHint {
+            entry,
+            serial,
+            trained,
+        }
+    }
+
     #[test]
     fn reconcile_retries_on_change_or_deadline() {
         let activity = |layout| DisplayActivity {
             layout,
-            links: Some(vec![(42, 7)]),
+            links: Some(vec![link_hint(42, 7, false)]),
             wake_pending: false,
             wake_hold: false,
         };
@@ -5874,6 +5892,13 @@ displayplacer "id:ABC enabled:true"
         };
         assert!(!last.due(&activity(vec![(1, false)]), now + Duration::from_secs(5)));
         assert!(last.due(&activity(vec![(1, true)]), now));
+        assert!(last.due(
+            &DisplayActivity {
+                links: Some(vec![link_hint(42, 7, true)]),
+                ..activity(vec![(1, false)])
+            },
+            now
+        ));
         assert!(last.due(
             &DisplayActivity {
                 links: Some(vec![]),
@@ -5921,7 +5946,7 @@ displayplacer "id:ABC enabled:true"
     fn active_saved_link_missing_from_the_os_layout_uses_the_shorter_fallback() {
         let activity = DisplayActivity {
             layout: vec![(1, true)],
-            links: Some(vec![(1, 42)]),
+            links: Some(vec![link_hint(1, 42, true)]),
             wake_pending: false,
             wake_hold: false,
         };
@@ -5941,10 +5966,19 @@ displayplacer "id:ABC enabled:true"
     fn missed_reconnect_needs_a_new_physical_link_with_the_same_serial() {
         let mut display = external_display(true);
         display.serial_id = Some("s42".to_owned());
-        assert!(!newly_connected(&display, &[(1, 42)], &[(1, 42), (2, 7)]));
-        assert!(newly_connected(&display, &[(1, 42)], &[(2, 42)]));
+        let untrained = [link_hint(1, 42, false)];
+        assert!(!newly_connected(
+            &display,
+            &untrained,
+            &[link_hint(1, 42, true), link_hint(2, 7, true)]
+        ));
+        assert!(newly_connected(
+            &display,
+            &untrained,
+            &[link_hint(2, 42, true)]
+        ));
         display.serial_id = Some("s0".to_owned());
-        assert!(!newly_connected(&display, &[], &[(2, 0)]));
+        assert!(!newly_connected(&display, &[], &[link_hint(2, 0, true)]));
     }
 
     #[test]

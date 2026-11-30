@@ -1,13 +1,14 @@
 use super::{
     ActionMode, AppResult, AutoWatchAction, ClamshellState, DISPLAY_GENERATION, Display,
     INTERNAL_RESTORE_ATTEMPTS, K_CG_DISPLAY_ADD_FLAG, K_CG_DISPLAY_DISABLED_FLAG,
-    K_CG_DISPLAY_REMOVE_FLAG, MonitorTarget, ParsedDisplayplacer, WAKE_AUTO_DISABLE_HOLD_FILE_NAME,
-    any_target_connected, clear_wake_auto_disable_hold, disable_internal_from_snapshot,
-    load_displayplacer, load_targets, log_event, normalized_persistent_identity,
-    pending_internal_recovery, pending_wake_restore, periodic_guard, probe_display_active,
-    read_clamshell_state, read_support_file, restore_after_display_loss,
-    restore_internal_only_safety, safety_targets, same_display_identity, state_value_from_body,
-    support_file_path, try_lock_display_mutation, wake_auto_disable_hold,
+    K_CG_DISPLAY_REMOVE_FLAG, MonitorTarget, ParsedDisplayplacer, TargetPresence,
+    WAKE_AUTO_DISABLE_HOLD_FILE_NAME, any_target_connected, clear_wake_auto_disable_hold,
+    disable_internal_from_snapshot, fresh_guard_presence, load_displayplacer, load_targets,
+    log_event, normalized_persistent_identity, pending_internal_recovery, pending_wake_restore,
+    periodic_guard, probe_display_active, read_clamshell_state, read_support_file,
+    restore_after_display_loss, restore_internal_only_safety, safety_targets,
+    same_display_identity, state_value_from_body, support_file_path, try_lock_display_mutation,
+    wake_auto_disable_hold,
 };
 use std::{
     collections::VecDeque,
@@ -231,6 +232,15 @@ pub(super) fn disable(
             .displays
             .iter()
             .any(|d| d.is_internal() && d.is_enabled());
+        if result.is_err() && external_driven && !internal_enabled {
+            // A displayplacer configuration can take effect even when the client
+            // exits nonzero. Independently confirm the exact target and the
+            // built-in's absence before accepting this apparent success.
+            let identity =
+                MonitorTarget::from_display(target).ok_or("external identity unavailable")?;
+            let (external, builtin, matched) = fresh_guard_presence(&[identity], &[])?;
+            return Ok((external && matched == TargetPresence::Connected, builtin));
+        }
         Ok((external_driven, internal_enabled))
     };
     let verified = verify().or_else(|error| {
@@ -254,9 +264,14 @@ pub(super) fn disable(
     }
     match verified {
         Ok((true, internal_enabled)) => {
-            result?;
             if internal_enabled {
+                result?;
                 return Ok(AutoWatchAction::None);
+            }
+            if let Err(error) = result {
+                log_event(&format!(
+                    "auto-off: displayplacer reported an error after verified commit for display {id}: {error}"
+                ));
             }
             if wake_auto_disable_hold()? {
                 clear_wake_auto_disable_hold()?;
@@ -273,7 +288,9 @@ pub(super) fn disable(
                 ));
             }
             drop(lock);
-            restore_after_display_loss(id, mode, verbose)
+            let action = restore_after_display_loss(id, mode, verbose)?;
+            result?;
+            Ok(action)
         }
     }
 }

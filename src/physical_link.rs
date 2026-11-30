@@ -151,11 +151,22 @@ pub(super) fn ports() -> Option<Vec<Port>> {
 
 /// Invalidate a settled layout even if CoreGraphics missed a notification.
 /// This weaker signal never authorizes disabling a display.
-pub(super) fn activity_hint() -> Option<Vec<(u64, u32)>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ActivityHint {
+    pub(super) entry: u64,
+    pub(super) serial: u32,
+    pub(super) trained: bool,
+}
+
+pub(super) fn activity_hint() -> Option<Vec<ActivityHint>> {
     let mut active: Vec<_> = ports()?
         .into_iter()
         .filter(|p| p.active && p.high)
-        .map(|p| (p.entry, p.serial))
+        .map(|p| ActivityHint {
+            entry: p.entry,
+            serial: p.serial,
+            trained: p.trained_source(),
+        })
         .collect();
     active.sort_unstable();
     Some(active)

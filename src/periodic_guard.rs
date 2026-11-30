@@ -14,6 +14,25 @@ const OBSERVED_WAKE: &str = "guard-observed-wake";
 const VERIFIED_LINK: &str = "guard-verified-link";
 const RECHECK_SECS: u64 = 300;
 
+// Once the laptop panel is being recovered, the previous cable's absence has
+// already been acted on. A newly connected display can be active in macOS
+// for several seconds before the replacement IOKit entry publishes its serial.
+pub(super) fn forget_pre_restore_link() {
+    if let Err(error) = remove_support_file(VERIFIED_LINK) {
+        super::log_event(&format!(
+            "safety: could not retire previous physical link: {error}"
+        ));
+    }
+}
+
+fn update_proof_if_current(previous: Option<&str>, update: impl FnOnce()) {
+    if let Ok(_lock) = super::try_lock_display_mutation()
+        && read_support_file(VERIFIED_LINK).is_ok_and(|current| current.as_deref() == previous)
+    {
+        update();
+    }
+}
+
 fn registry(class: &str) -> Option<String> {
     let out = run_command_with_timeout(
         "/usr/sbin/ioreg",
@@ -292,12 +311,38 @@ fn recover_disappeared_port(
     let Some(serial) = missing_verified_port(proof, wake, targets, now, first) else {
         return Ok(false);
     };
-    std::thread::sleep(Duration::from_millis(200));
+    // Let a re-enumerating transport publish its replacement entry. Only the
+    // disputed case waits. If CoreGraphics also lost the screen, recover now.
+    let identity = format!("s{serial}");
+    let same_screen = super::query_online_display_ids().ok().and_then(|ids| {
+        ids.into_iter().find(|&id| {
+            if super::display_is_builtin(id) || !super::display_active_in_process(id) {
+                return false;
+            }
+            let observed = super::current_external_identity(id);
+            targets.iter().any(|target| {
+                target.serial_id.as_deref() == Some(&identity) && target.matches_display(&observed)
+            })
+        })
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while same_screen.is_some_and(super::display_active_in_process)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(250));
+        if !super::physical_link::ports().is_some_and(|ports| {
+            missing_verified_port(proof, wake, targets, now, &ports) == Some(serial)
+        }) || !read_support_file(VERIFIED_LINK).is_ok_and(|v| v.as_deref() == Some(proof))
+        {
+            return Ok(false);
+        }
+    }
     let _lock = super::recovery_mutation_lock(ActionMode::Execute, "verified-link-loss");
     let Some(targets) = safety_targets("verified-link-loss", ActionMode::Execute) else {
         return Ok(false);
     };
-    if read_clamshell_state(verbose) != ClamshellState::Open
+    if !read_support_file(VERIFIED_LINK).is_ok_and(|v| v.as_deref() == Some(proof))
+        || read_clamshell_state(verbose) != ClamshellState::Open
         || !Wake::read().is_some_and(|current| current.token() == wake.token())
         || !super::physical_link::ports().is_some_and(|ports| {
             missing_verified_port(proof, wake, &targets, now, &ports) == Some(serial)
@@ -310,7 +355,7 @@ fn recover_disappeared_port(
     // An ADD from before this loss cannot authorize switching the built-in off again.
     super::mark_external_loss_auto_disable_hold();
     super::log_event(&format!(
-        "safety: verified registry entry for s{serial} absent on two scans; protecting built-in"
+        "safety: verified physical link for s{serial} remained absent after checking the current desktop and transport; protecting built-in"
     ));
     if !super::builtin_display_active() && read_clamshell_state(verbose) != ClamshellState::Closed {
         super::restore_internal_only_safety(
@@ -319,6 +364,7 @@ fn recover_disappeared_port(
             super::INTERNAL_RESTORE_ATTEMPTS,
         )?;
     }
+    forget_pre_restore_link();
     Ok(true)
 }
 
@@ -381,7 +427,6 @@ pub(super) fn run(verbose: bool) -> AppResult<()> {
         ports.as_deref(),
     ) && recover_disappeared_port(proof, wake, targets, now, ports, verbose)?
     {
-        let _ = remove_support_file(VERIFIED_LINK);
         return Ok(());
     }
     // An inconclusive read invalidates fast-path eligibility. Keep the prior
@@ -396,10 +441,12 @@ pub(super) fn run(verbose: bool) -> AppResult<()> {
             .is_some_and(|age| age <= RECHECK_SECS + 60)
         {
             if record == prior {
-                let _ = super::write_support_file(VERIFIED_LINK, &format!("unsettled {prior}"));
+                update_proof_if_current(Some(record), || {
+                    let _ = super::write_support_file(VERIFIED_LINK, &format!("unsettled {prior}"));
+                });
             }
         } else {
-            let _ = remove_support_file(VERIFIED_LINK);
+            update_proof_if_current(Some(record), forget_pre_restore_link);
         }
     }
     let parsed = check_internal_guard("launchd", mode, verbose, lid)?;
@@ -408,7 +455,17 @@ pub(super) fn run(verbose: bool) -> AppResult<()> {
             .as_deref()
             .is_some_and(|targets| link.confirmed(&parsed, targets))
     {
-        let _ = super::write_support_file(VERIFIED_LINK, &format!("{now} {key}"));
+        // A recovery can consume this record during the full WindowServer check.
+        // Publish fresh physical proof only while the same transport still exists.
+        let expected = read_support_file(VERIFIED_LINK).ok().flatten();
+        update_proof_if_current(expected.as_deref(), || {
+            if targets
+                .as_deref()
+                .is_some_and(|targets| read_link(targets) == Some(link))
+            {
+                let _ = super::write_support_file(VERIFIED_LINK, &format!("{now} {key}"));
+            }
+        });
     }
     if let Some(wake) = wake
         && wake.should_record(previous.as_deref())
