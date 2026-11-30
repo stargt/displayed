@@ -123,45 +123,33 @@ auto targets are merged into the interactive list even when disconnected, so you
 can select a disconnected target and press `a` to remove it. Display list numbers
 are only for current UI selection and are not used as the watch identity.
 
-While interactive mode is open, saved auto targets are always watched. If a
-saved target is connected, `displayed` automatically disables the internal
-display. If no saved target is connected and the internal display is not
-enabled, `displayed` requests the native internal restore path so unplugging the
-external monitor does not leave the Mac without an active display. The watch
-path registers a CoreGraphics display reconfiguration callback and also performs
-a periodic reconcile. Interactive mode also applies this no-enabled-display
-safety restore even when no auto target is saved. When CoreGraphics reports a
-non-internal display remove/disable event, interactive mode runs the safety
-restore before trusting the latest `displayplacer` state because that state can
-be stale during hot unplug. A remembered internal display disable event is not a
-restore trigger, so auto-disabling the built-in display cannot loop against the
-safety restore. Every 5 seconds, the interactive watcher checks the online
-display IDs and their enabled state on its existing CoreGraphics connection.
-Once a fresh recovery check finds a healthy, unchanged layout, idle ticks
-skip the `displayplacer list` subprocesses and terminal redraw. Display and
-power events still trigger fresh checks. While wake recovery is pending, or if
-notification registration fails or the layout cannot be verified, the watcher
-keeps the full periodic check.
+With a saved external monitor connected, the interactive watcher checks that the
+same monitor is enabled and actively driven immediately before disabling the
+built-in. Automatic writes are coordinated with the scheduled guard. After an
+off request the watcher verifies the resulting layout and starts recovery if
+the target disappeared during the change.
+
+A burst of display notifications triggers a single evaluation. An external
+loss takes priority over automatic off. The built-in panel's own disable
+notification cannot trigger unplug recovery. The interactive watcher checks
+again after a transition has had one second to settle. Its five-second idle
+tick compares the existing CoreGraphics connection and the native DisplayPort
+transport state. A changed transport can prompt a check even if CoreGraphics
+missed the notification. A healthy layout needs a full recheck only after
+five minutes. An inconclusive layout is rechecked after 30 seconds, or sooner
+when its state changes. The UI reuses the decision's screen list where possible.
+Non-interactive `watch` also groups display events and uses its requested
+reconcile interval (60 seconds by default).
+
 Interactive and executing watch modes require a macOS graphical login session.
 A terminal allocated by a background job can lack access to WindowServer.
-In that session the watcher exits before it can issue display configuration
-requests. If a periodic recovery fails on an unchanged layout, another timer
-retry waits up to 30 seconds. A display event, power event or manual refresh
-clears that delay. Non-interactive watch uses the requested interval, defaulting
-to 60 seconds.
 
 ## Internal Display Guard
 
-`displayed guard` is a one-shot safety check. It never disables the internal
-display and never rearranges displays. It restores the internal display only when
-the lid permits recovery, no saved auto-target is connected, and the built-in
-itself is absent. A closed lid leaves the guard idle.
-
-The scheduled guard checks the lid and the current sleep/wake cycle. On a new
-lid wake it verifies the built-in panel and retries recovery on the next
-interval if necessary, even when no interactive watcher was running before
-sleep. A closed lid defers recovery. The guard and power callback serialize
-wake recovery.
+`displayed guard` is a one-shot, restore-only safety check. It also covers a
+watcher that has stopped or become unresponsive. On a new wake the scheduled
+guard checks the current lid and display state. Recovery remains pending
+while the lid is closed.
 
 With the lid open, the guard identifies saved monitors from a fresh
 `displayplacer list`. For a lit saved DisplayPort monitor with a reported
@@ -173,16 +161,19 @@ changed link, an unsupported monitor, a new wake cycle or an unreadable
 snapshot uses the full guard immediately. The one-shot guard needs no resident
 helper.
 
-If the saved external is absent, a fresh CoreGraphics child checks whether the
-built-in is online. This covers an enabled built-in in display sleep. A probe
-failure allows recovery. Lid wake separately verifies that the panel is active
-because WindowServer can retain a pre-sleep external after an unplug.
+A failed monitor lookup leaves the target's presence unknown. If the built-in
+is off and an external screen is online, the guard checks for a live, trained
+link to the saved monitor. If the link cannot confirm it, it retries the list
+once before choosing recovery. A confirmed loss of the last target or an empty
+online screen list can start recovery immediately. A display-asleep built-in
+still counts as online during an ordinary idle check.
 
-The long-running watcher's restore path shares this signal: it will not restore
-the built-in while an external is present on the desktop, so a display-asleep
-external no longer makes the watcher spin failing enables against the
-intentionally-disabled built-in during idle. A genuine unplug still removes the
-external from the online list, so the built-in is restored as before.
+The guard records an outstanding internal recovery before attempting to
+enable the panel. A fresh process must see the built-in active before the
+operation succeeds. A closed lid leaves recovery pending. The next guard or
+watcher can finish it if the first process exits. A reconnected saved monitor
+must have both a verified live physical link and an active matching screen to
+satisfy pending recovery on its own.
 
 ```sh
 displayed guard
@@ -196,16 +187,13 @@ sleep immediately. It does not run a synchronous private display transaction in
 the sleep callback because lid-close can block that transaction for about ten
 seconds and still reject it.
 
-After `SystemHasPoweredOn`, a real lid wake gets a short grace period for the
-built-in panel to become active. If it remains inactive, `displayed` restores it
-even when the previous saved external is still reported as present; that stale
-report can survive deep sleep until another hotplug. Normal non-lid wake and the
-periodic guard keep the online-presence policy above, so an external in ordinary
-DPMS sleep does not cause repeated internal-display flicker. The pending marker is
-cleared only after an active built-in is verified. A separate post-wake hold keeps
-the auto watcher from immediately undoing that recovery based on the same dark
-external phantom; the hold is released when the saved target is observed active or
-absent.
+After `SystemHasPoweredOn`, a driven saved monitor on a freshly verified
+physical link can satisfy wake recovery. Otherwise the watcher gives the
+built-in a short grace period and restores it if necessary. A post-wake
+auto-off request needs stronger evidence because WindowServer can retain a
+pre-sleep external display. The watcher checks the saved monitor is active
+and requires either a matching trained physical link or a fresh add event for
+that display after wake. If neither is available, the built-in stays usable.
 
 ```sh
 displayed
@@ -266,6 +254,12 @@ the TUI, use:
 ```sh
 displayed watch
 ```
+
+While `watch --target-id` or `watch --target-serial` is running, the guard
+also recognizes the external display the watcher has identified. A numeric
+contextual ID binds to the first monitor seen at that ID for the duration of
+the watch. The guard stops honoring this temporary selection when the watcher
+exits, including after a crash. Dry runs do not register a selection.
 
 Saved targets can be inspected or cleared:
 

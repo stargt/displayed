@@ -1,0 +1,162 @@
+//! Live DisplayPort transport properties. Reading the I/O Registry does not open
+//! a WindowServer connection. Unsupported hardware simply yields no proof.
+use std::ffi::{CStr, c_char, c_void};
+use std::ptr;
+
+type CFRef = *const c_void;
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOServiceMatching(name: *const c_char) -> CFRef;
+    fn IOServiceGetMatchingServices(port: u32, matching: CFRef, iter: *mut u32) -> i32;
+    fn IOIteratorNext(iter: u32) -> u32;
+    fn IOIteratorIsValid(iter: u32) -> u32;
+    fn IORegistryEntryGetRegistryEntryID(entry: u32, id: *mut u64) -> i32;
+    fn IORegistryEntryCreateCFProperties(
+        entry: u32,
+        properties: *mut CFRef,
+        allocator: CFRef,
+        opts: u32,
+    ) -> i32;
+    fn IOObjectRelease(object: u32) -> i32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFStringCreateWithCString(allocator: CFRef, value: *const c_char, encoding: u32) -> CFRef;
+    fn CFDictionaryGetValue(dictionary: CFRef, key: CFRef) -> CFRef;
+    fn CFGetTypeID(value: CFRef) -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFNumberGetValue(number: CFRef, kind: isize, value: *mut i64) -> u8;
+    fn CFEqual(a: CFRef, b: CFRef) -> u8;
+    fn CFRelease(value: CFRef);
+    static kCFBooleanTrue: CFRef;
+}
+
+struct IoObject(u32);
+impl Drop for IoObject {
+    fn drop(&mut self) {
+        unsafe { IOObjectRelease(self.0) };
+    }
+}
+
+struct Value(CFRef);
+impl Drop for Value {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.0) };
+    }
+}
+
+impl Value {
+    fn string(s: &CStr) -> Option<Self> {
+        // All callers pass ASCII literals. kCFStringEncodingASCII = 0x0600.
+        let key = unsafe { CFStringCreateWithCString(ptr::null(), s.as_ptr(), 0x0600) };
+        if key.is_null() { None } else { Some(Self(key)) }
+    }
+
+    fn get(&self, key: &CStr) -> CFRef {
+        Value::string(key).map_or(ptr::null(), |key| unsafe {
+            CFDictionaryGetValue(self.0, key.0)
+        })
+    }
+
+    fn text_is(&self, key: &CStr, expected: &CStr) -> bool {
+        let raw = self.get(key);
+        !raw.is_null() && Value::string(expected).is_some_and(|s| unsafe { CFEqual(raw, s.0) != 0 })
+    }
+
+    fn number(&self, key: &CStr) -> u32 {
+        let raw = self.get(key);
+        let mut value = 0i64;
+        // kCFNumberSInt64Type = 4. Missing or invalid properties cannot prove a link.
+        if !raw.is_null()
+            && unsafe {
+                CFGetTypeID(raw) == CFNumberGetTypeID() && CFNumberGetValue(raw, 4, &mut value) != 0
+            }
+        {
+            u32::try_from(value).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Port {
+    pub(super) entry: u64,
+    pub(super) serial: u32,
+    pub(super) active: bool,
+    pub(super) high: bool,
+    pub(super) source: bool,
+    pub(super) sinks: u32,
+    pub(super) lanes: u32,
+    pub(super) rate: u32,
+}
+
+impl Port {
+    pub(super) fn trained_source(self) -> bool {
+        self.active
+            && self.high
+            && self.source
+            && self.sinks == 1
+            && self.lanes > 0
+            && self.rate > 0
+            && self.serial != 0
+            && self.serial != u32::MAX
+    }
+}
+
+pub(super) fn ports() -> Option<Vec<Port>> {
+    let matching = unsafe { IOServiceMatching(c"IOPortTransportStateDisplayPort".as_ptr()) };
+    let mut iter = 0;
+    // IOServiceGetMatchingServices consumes the dictionary, including on failure.
+    if matching.is_null()
+        || unsafe { IOServiceGetMatchingServices(0, matching, &mut iter) } != 0
+        || iter == 0
+    {
+        return None;
+    }
+    let iter = IoObject(iter);
+    let mut ports = Vec::new();
+    loop {
+        let next = unsafe { IOIteratorNext(iter.0) };
+        if next == 0 {
+            break;
+        }
+        let entry = IoObject(next);
+        let mut id = 0;
+        let mut properties = ptr::null();
+        if unsafe { IORegistryEntryGetRegistryEntryID(entry.0, &mut id) } != 0
+            || unsafe {
+                IORegistryEntryCreateCFProperties(entry.0, &mut properties, ptr::null(), 0)
+            } != 0
+            || properties.is_null()
+        {
+            return None;
+        }
+        let properties = Value(properties);
+        ports.push(Port {
+            entry: id,
+            serial: properties.number(c"SerialNumber"),
+            active: properties.get(c"Active") == unsafe { kCFBooleanTrue },
+            high: properties.text_is(c"HPD_StateDescription", c"High"),
+            source: properties.text_is(c"RoleDescription", c"Source"),
+            sinks: properties.number(c"SinkCount"),
+            lanes: properties.number(c"LaneCount"),
+            rate: properties.number(c"LinkRate"),
+        });
+    }
+    (unsafe { IOIteratorIsValid(iter.0) } != 0).then_some(ports)
+}
+
+/// Invalidate a settled layout even if CoreGraphics missed a notification.
+/// This weaker signal never authorizes disabling a display.
+pub(super) fn activity_hint() -> Option<Vec<(u64, u32)>> {
+    let mut active: Vec<_> = ports()?
+        .into_iter()
+        .filter(|p| p.active && p.high)
+        .map(|p| (p.entry, p.serial))
+        .collect();
+    active.sort_unstable();
+    Some(active)
+}

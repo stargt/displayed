@@ -2,12 +2,13 @@
 //! physical link as a positive hint between full checks. Unknown input always
 //! falls back to the regular guard, including on systems without these services.
 use super::{
-    ActionMode, AppResult, ClamshellState, MonitorTarget, ParsedDisplayplacer,
-    check_internal_guard, load_targets, pending_wake_restore, read_clamshell_state,
-    read_support_file, remove_support_file, run_command_with_timeout, run_wake_recovery_once,
-    support_file_path, unix_timestamp, wake_reason_output_contains_lid,
+    ActionMode, AppResult, BUILTIN_PROBE_TIMEOUT, ClamshellState, MonitorTarget,
+    ParsedDisplayplacer, check_internal_guard, display_active, load_displayplacer_with_timeout,
+    pending_wake_restore, read_clamshell_state, read_support_file, remove_support_file,
+    run_command_with_timeout, run_wake_recovery_once, safety_targets, unix_timestamp,
+    wake_reason_output_contains_lid,
 };
-use std::{fs, time::Duration};
+use std::time::Duration;
 
 const OBSERVED_WAKE: &str = "guard-observed-wake";
 const VERIFIED_LINK: &str = "guard-verified-link";
@@ -32,17 +33,6 @@ fn property<'a>(row: &'a str, key: &str) -> Option<&'a str> {
         .find_map(|(k, v)| {
             (k.strip_prefix('"')?.strip_suffix('"')? == key).then(|| v.trim_matches('"'))
         })
-}
-
-fn store(name: &str, value: &str) -> AppResult<()> {
-    let path = support_file_path(name)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-    fs::write(&temporary, value)?;
-    fs::rename(temporary, path)?;
-    Ok(())
 }
 
 pub(super) struct Wake {
@@ -85,7 +75,7 @@ impl Wake {
 
     pub(super) fn acknowledge(&self) {
         // Missing optional state must never prevent a display recovery.
-        let _ = store(OBSERVED_WAKE, &self.token());
+        let _ = super::write_support_file(OBSERVED_WAKE, &self.token());
     }
 }
 
@@ -96,41 +86,17 @@ struct Link {
 }
 
 impl Link {
-    fn from_registry(body: &str, targets: &[MonitorTarget]) -> Option<Self> {
-        for record in body.split("+-o ").skip(1) {
-            let header = record.lines().next()?;
-            if !header.contains("<class IOPortTransportStateDisplayPort,")
-                || property(record, "Active") != Some("Yes")
-                || property(record, "HPD_StateDescription") != Some("High")
-                || property(record, "RoleDescription") != Some("Source")
-                || property(record, "SinkCount") != Some("1")
-                || !["LaneCount", "LinkRate"].iter().all(|key| {
-                    property(record, key)
-                        .and_then(|n| n.parse::<u32>().ok())
-                        .is_some_and(|n| n > 0)
-                })
-            {
-                continue;
-            }
-            let Some(serial) = property(record, "SerialNumber").and_then(|s| s.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            if serial == 0 || serial == u32::MAX {
-                continue;
-            }
-            let serial = format!("s{serial}");
-            if !targets
+    fn from_ports(ports: &[super::physical_link::Port], targets: &[MonitorTarget]) -> Option<Self> {
+        ports.iter().filter(|p| p.trained_source()).find_map(|p| {
+            let serial = format!("s{}", p.serial);
+            targets
                 .iter()
-                .any(|target| target.serial_id.as_deref() == Some(&serial))
-            {
-                continue;
-            }
-            let entry =
-                u64::from_str_radix(header.split_once(", id 0x")?.1.split(',').next()?, 16).ok()?;
-            return Some(Self { entry, serial });
-        }
-        None
+                .any(|t| t.serial_id.as_deref() == Some(&serial))
+                .then_some(Self {
+                    entry: p.entry,
+                    serial,
+                })
+        })
     }
 
     fn confirmed(&self, parsed: &ParsedDisplayplacer, targets: &[MonitorTarget]) -> bool {
@@ -147,6 +113,41 @@ impl Link {
     }
 }
 
+fn read_link(targets: &[MonitorTarget]) -> Option<Link> {
+    if targets.is_empty() {
+        return None;
+    }
+    Link::from_ports(&super::physical_link::ports()?, targets)
+}
+
+pub(super) fn live_saved_link(targets: &[MonitorTarget]) -> bool {
+    read_link(targets).is_some()
+}
+
+pub(super) fn verified_active_saved_target(targets: &[MonitorTarget]) -> bool {
+    let Some(link) = read_link(targets) else {
+        return false;
+    };
+    let parsed = match load_displayplacer_with_timeout(BUILTIN_PROBE_TIMEOUT) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            super::log_event(&format!(
+                "wake-recovery: could not confirm saved external: {error}"
+            ));
+            return false;
+        }
+    };
+    let active = parsed.displays.iter().any(|display| {
+        !display.remembered_absent
+            && !display.is_internal()
+            && display.is_enabled()
+            && display.serial_id.as_deref() == Some(&link.serial)
+            && targets.iter().any(|target| target.matches_display(display))
+            && display.contextual_display_id().is_some_and(display_active)
+    });
+    active && read_link(targets) == Some(link)
+}
+
 fn fresh_match(cached: &str, key: &str, now: u64) -> bool {
     let Some((time, old_key)) = cached.split_once(' ') else {
         return false;
@@ -161,27 +162,171 @@ fn fresh_match(cached: &str, key: &str, now: u64) -> bool {
 
 // On upgrade the first saved observation may be missing. Only treat a
 // preexisting lid-wake reason as new if the kernel just recorded the wake.
-fn recent_system_wake() -> bool {
-    let Ok(out) = run_command_with_timeout(
+pub(super) fn system_wake_time_us() -> Option<u64> {
+    let out = run_command_with_timeout(
         "/usr/sbin/sysctl",
         &["-n", "kern.waketime"],
         Duration::from_secs(1),
-    ) else {
-        return false;
-    };
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let text = String::from_utf8_lossy(&out.stdout);
-    let seconds = text
-        .split_once("sec = ")
-        .and_then(|(_, rest)| rest.split(',').next())
-        .and_then(|s| s.trim().parse::<u64>().ok());
+    let (seconds, rest) = text.split_once("sec = ")?.1.split_once(',')?;
+    let micros = rest
+        .split_once("usec = ")?
+        .1
+        .split_once('}')?
+        .0
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    if micros >= 1_000_000 {
+        return None;
+    }
     seconds
+        .trim()
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1_000_000)?
+        .checked_add(micros)
+}
+
+fn recent_system_wake() -> bool {
+    system_wake_time_us()
+        .map(|t| t / 1_000_000)
         .zip(unix_timestamp().ok())
         .and_then(|(wake, now)| now.checked_sub(wake))
         .is_some_and(|age| age <= 60)
 }
 
+// A successful scan that still contains the old registry entry or its serial
+// is not an unplug, even when idle power management drops link training.
+fn missing_verified_port(
+    proof: &str,
+    wake: &Wake,
+    targets: &[MonitorTarget],
+    now: u64,
+    ports: &[super::physical_link::Port],
+) -> Option<u32> {
+    let mut fields = proof
+        .strip_prefix("unsettled ")
+        .unwrap_or(proof)
+        .split_whitespace();
+    let checked: u64 = fields.next()?.parse().ok()?;
+    let cycle = fields.next()?;
+    let entry: u64 = fields.next()?.parse().ok()?;
+    let serial = fields.next()?;
+    let number = serial.strip_prefix('s')?.parse::<u32>().ok()?;
+    if fields.next().is_some()
+        || cycle != wake.token()
+        || now.checked_sub(checked)? > RECHECK_SECS + 60
+        || !targets
+            .iter()
+            .any(|t| t.serial_id.as_deref() == Some(serial))
+        || ports.iter().any(|p| p.entry == entry || p.serial == number)
+    {
+        return None;
+    }
+    Some(number)
+}
+
+fn other_saved_output_is_driven(targets: &[MonitorTarget], lost_serial: u32) -> bool {
+    let lost = format!("s{lost_serial}");
+    let is_lost = |d: &super::Display| {
+        d.serial_id.as_deref() == Some(&lost)
+            || targets
+                .iter()
+                .any(|t| t.serial_id.as_deref() == Some(&lost) && t.matches_display(d))
+    };
+    let remaining: Vec<_> = targets
+        .iter()
+        .filter(|t| t.serial_id.as_deref() != Some(&lost))
+        .collect();
+    if remaining.is_empty() {
+        return false;
+    }
+    let Ok(layout) = load_displayplacer_with_timeout(BUILTIN_PROBE_TIMEOUT) else {
+        return false;
+    };
+    let Ok(online) = super::query_online_display_ids() else {
+        return false;
+    };
+    layout.displays.iter().any(|d| {
+        !d.is_internal()
+            && !d.remembered_absent
+            && d.is_enabled()
+            && !is_lost(d)
+            && remaining.iter().any(|t| t.matches_display(d))
+            && d.contextual_display_id().is_some_and(|id| {
+                if !online.contains(&id)
+                    || super::display_is_builtin(id)
+                    || !super::display_active_in_process(id)
+                {
+                    return false;
+                }
+                let current = super::current_external_identity(id);
+                if is_lost(&current) {
+                    return false;
+                }
+                match (
+                    super::normalized_persistent_identity(d.persistent_id.as_deref()),
+                    super::normalized_persistent_identity(current.persistent_id.as_deref()),
+                ) {
+                    (Some(first), Some(second)) => first == second,
+                    _ => super::same_display_identity(d, &current),
+                }
+            })
+    })
+}
+
+fn recover_disappeared_port(
+    proof: &str,
+    wake: &Wake,
+    targets: &[MonitorTarget],
+    now: u64,
+    first: &[super::physical_link::Port],
+    verbose: bool,
+) -> AppResult<bool> {
+    let Some(serial) = missing_verified_port(proof, wake, targets, now, first) else {
+        return Ok(false);
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    let _lock = super::recovery_mutation_lock(ActionMode::Execute, "verified-link-loss");
+    let Some(targets) = safety_targets("verified-link-loss", ActionMode::Execute) else {
+        return Ok(false);
+    };
+    if read_clamshell_state(verbose) != ClamshellState::Open
+        || !Wake::read().is_some_and(|current| current.token() == wake.token())
+        || !super::physical_link::ports().is_some_and(|ports| {
+            missing_verified_port(proof, wake, &targets, now, &ports) == Some(serial)
+        })
+        || other_saved_output_is_driven(&targets, serial)
+    {
+        return Ok(false);
+    }
+    // Even two independent WindowServer connections may still see the vanished target.
+    // An ADD from before this loss cannot authorize switching the built-in off again.
+    super::mark_external_loss_auto_disable_hold();
+    super::log_event(&format!(
+        "safety: verified registry entry for s{serial} absent on two scans; protecting built-in"
+    ));
+    if !super::builtin_display_active() && read_clamshell_state(verbose) != ClamshellState::Closed {
+        super::restore_internal_only_safety(
+            ActionMode::Execute,
+            verbose,
+            super::INTERNAL_RESTORE_ATTEMPTS,
+        )?;
+    }
+    Ok(true)
+}
+
 pub(super) fn run(verbose: bool) -> AppResult<()> {
     let mode = ActionMode::Execute;
+    if super::resume_pending_internal_recovery("launchd", mode, verbose)?.is_some() {
+        return Ok(());
+    }
     let previous = read_support_file(OBSERVED_WAKE).ok().flatten();
     let wake = Wake::read();
     if pending_wake_restore()?.is_some() {
@@ -203,13 +348,19 @@ pub(super) fn run(verbose: bool) -> AppResult<()> {
         return Ok(());
     }
 
-    let targets = load_targets().unwrap_or_default();
-    let link = if lid == ClamshellState::Open && wake.is_some() && !targets.is_empty() {
-        registry("IOPortTransportStateDisplayPort")
-            .and_then(|body| Link::from_registry(&body, &targets))
+    let targets = safety_targets("launchd", mode);
+    let ports = if lid == ClamshellState::Open
+        && wake.is_some()
+        && targets.as_ref().is_some_and(|t| !t.is_empty())
+    {
+        super::physical_link::ports()
     } else {
         None
     };
+    let link = ports
+        .as_deref()
+        .zip(targets.as_deref())
+        .and_then(|(ports, targets)| Link::from_ports(ports, targets));
     let key = link.as_ref().zip(wake.as_ref()).map(|(l, w)| l.key(w));
     let now = unix_timestamp()?;
     let cached = read_support_file(VERIFIED_LINK).ok().flatten();
@@ -223,16 +374,41 @@ pub(super) fn run(verbose: bool) -> AppResult<()> {
         }
         return Ok(());
     }
-    // Discard a previous positive result before attempting the fresh check: a
-    // failure, unplug, wake or target edit must not revive that result later.
-    if cached.is_some() {
-        let _ = remove_support_file(VERIFIED_LINK);
-    }
-    let parsed = check_internal_guard("launchd", mode, verbose, lid, &targets)?;
-    if let (Some(key), Some(link), Some(parsed)) = (key, link, parsed)
-        && link.confirmed(&parsed, &targets)
+    if let (Some(proof), Some(wake), Some(targets), Some(ports)) = (
+        cached.as_deref(),
+        wake.as_ref(),
+        targets.as_deref(),
+        ports.as_deref(),
+    ) && recover_disappeared_port(proof, wake, targets, now, ports, verbose)?
     {
-        let _ = store(VERIFIED_LINK, &format!("{now} {key}"));
+        let _ = remove_support_file(VERIFIED_LINK);
+        return Ok(());
+    }
+    // An inconclusive read invalidates fast-path eligibility. Keep the prior
+    // identity briefly as a loss witness if a later successful scan loses it.
+    if let Some(record) = cached.as_deref() {
+        let prior = record.strip_prefix("unsettled ").unwrap_or(record);
+        if prior
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .and_then(|t| now.checked_sub(t))
+            .is_some_and(|age| age <= RECHECK_SECS + 60)
+        {
+            if record == prior {
+                let _ = super::write_support_file(VERIFIED_LINK, &format!("unsettled {prior}"));
+            }
+        } else {
+            let _ = remove_support_file(VERIFIED_LINK);
+        }
+    }
+    let parsed = check_internal_guard("launchd", mode, verbose, lid)?;
+    if let (Some(key), Some(link), Some(parsed)) = (key, link, parsed)
+        && targets
+            .as_deref()
+            .is_some_and(|targets| link.confirmed(&parsed, targets))
+    {
+        let _ = super::write_support_file(VERIFIED_LINK, &format!("{now} {key}"));
     }
     if let Some(wake) = wake
         && wake.should_record(previous.as_deref())
@@ -247,17 +423,17 @@ mod tests {
     use super::*;
     use crate::{Display, parse_displayplacer};
 
-    const PORT: &str = r#"+-o DisplayPort  <class IOPortTransportStateDisplayPort, id 0x23, active>
-    {
-      "Active" = Yes
-      "HPD_StateDescription" = "High"
-      "RoleDescription" = "Source"
-      "SinkCount" = 1
-      "LaneCount" = 4
-      "LinkRate" = 3
-      "SerialNumber" = 4242
-    }
-"#;
+    use crate::physical_link::Port;
+    const PORT: Port = Port {
+        entry: 35,
+        serial: 4242,
+        active: true,
+        high: true,
+        source: true,
+        sinks: 1,
+        lanes: 4,
+        rate: 3,
+    };
 
     fn saved() -> MonitorTarget {
         MonitorTarget::from_display(&Display {
@@ -272,38 +448,60 @@ mod tests {
     #[test]
     fn link_requires_live_signals_on_the_same_saved_single_sink() {
         assert_eq!(
-            Link::from_registry(PORT, &[saved()]),
+            Link::from_ports(&[PORT], &[saved()]),
             Some(Link {
                 entry: 35,
                 serial: "s4242".into()
             })
         );
-        for (key, old, new) in [
-            ("Active", "Yes", "No"),
-            ("HPD_StateDescription", "\"High\"", "\"Low\""),
-            ("RoleDescription", "\"Source\"", "\"Sink\""),
-            ("SinkCount", "1", "2"),
-            ("LaneCount", "4", "0"),
-            ("LinkRate", "3", "0"),
-            ("SerialNumber", "4242", "0"),
-            ("SerialNumber", "4242", "4243"),
+        for invalid in [
+            Port {
+                active: false,
+                ..PORT
+            },
+            Port {
+                high: false,
+                ..PORT
+            },
+            Port {
+                source: false,
+                ..PORT
+            },
+            Port { sinks: 2, ..PORT },
+            Port { lanes: 0, ..PORT },
+            Port { rate: 0, ..PORT },
+            Port { serial: 0, ..PORT },
+            Port {
+                serial: u32::MAX,
+                ..PORT
+            },
+            Port {
+                serial: 4243,
+                ..PORT
+            },
         ] {
-            let record = PORT.replace(&format!("\"{key}\" = {old}"), &format!("\"{key}\" = {new}"));
-            assert!(Link::from_registry(&record, &[saved()]).is_none(), "{key}");
+            assert!(Link::from_ports(&[invalid], &[saved()]).is_none());
         }
-        let split = format!(
-            "{}{}",
-            PORT.replace("4242", "2"),
-            PORT.replace(" = Yes", " = No")
+        assert!(
+            Link::from_ports(
+                &[
+                    Port { serial: 2, ..PORT },
+                    Port {
+                        active: false,
+                        ..PORT
+                    }
+                ],
+                &[saved()]
+            )
+            .is_none()
         );
-        assert!(Link::from_registry(&split, &[saved()]).is_none());
-        assert!(Link::from_registry(PORT, &[]).is_none());
+        assert!(Link::from_ports(&[PORT], &[]).is_none());
     }
 
     #[test]
     fn a_full_check_must_confirm_the_same_live_enabled_monitor() {
         let target = saved();
-        let link = Link::from_registry(PORT, std::slice::from_ref(&target)).unwrap();
+        let link = Link::from_ports(&[PORT], std::slice::from_ref(&target)).unwrap();
         let mut layout = parse_displayplacer(
             "Persistent screen id: external-uuid\nSerial screen id: s4242\nType: 27 inch external screen\nEnabled: true\n",
         );
@@ -314,6 +512,40 @@ mod tests {
         layout.displays[0].enabled = Some(true);
         layout.displays[0].remembered_absent = true;
         assert!(!link.confirmed(&layout, &targets));
+    }
+
+    #[test]
+    fn missing_port_requires_recent_same_wake_proof_and_complete_disappearance() {
+        let wake = Wake {
+            id: "A".into(),
+            lid: false,
+        };
+        let target = [saved()];
+        let proof = "100 A:other 35 s4242";
+        let missing = |stamp: &str, when, ports: &[Port]| {
+            missing_verified_port(stamp, &wake, &target, when, ports)
+        };
+        assert_eq!(missing(proof, 101, &[]), Some(4242));
+        assert_eq!(
+            missing("unsettled 100 A:other 35 s4242", 103, &[]),
+            Some(4242)
+        );
+        assert_eq!(
+            missing(
+                proof,
+                101,
+                &[Port {
+                    active: false,
+                    high: false,
+                    ..PORT
+                }]
+            ),
+            None
+        );
+        assert_eq!(missing(proof, 101, &[Port { entry: 36, ..PORT }]), None);
+        assert_eq!(missing("100 B:other 35 s4242", 101, &[]), None);
+        assert_eq!(missing(proof, 101 + RECHECK_SECS + 60, &[]), None);
+        assert_eq!(missing_verified_port(proof, &wake, &[], 101, &[]), None);
     }
 
     #[test]

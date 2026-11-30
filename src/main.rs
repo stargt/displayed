@@ -1,11 +1,15 @@
+mod automatic_off;
 mod periodic_guard;
+mod physical_link;
+mod raw_watch;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::ffi::CString;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -24,7 +28,9 @@ use crossterm::{
 type AppResult<T> = Result<T, Box<dyn std::error::Error>>;
 const STATE_FILE_NAME: &str = "state";
 const TARGETS_FILE_NAME: &str = "targets";
+#[cfg(not(test))]
 const EVENT_LOG_FILE_NAME: &str = "displayed.log";
+const PENDING_INTERNAL_RECOVERY: &str = "pending-internal-recovery";
 const PENDING_WAKE_RESTORE_FILE_NAME: &str = "pending-wake-restore";
 const WAKE_AUTO_DISABLE_HOLD_FILE_NAME: &str = "wake-auto-disable-hold";
 const GUARD_LABEL: &str = "com.stargt.displayed.guard";
@@ -46,9 +52,7 @@ const FALLBACK_BUILTIN_DISPLAY_ID: CGDirectDisplayID = 1;
 type CGDisplayChangeSummaryFlags = u32;
 type CGDisplayConfigRef = *mut std::ffi::c_void;
 type CGError = i32;
-type CFRunLoopRef = *mut std::ffi::c_void;
-type CFRunLoopSourceRef = *mut std::ffi::c_void;
-type CFStringRef = *const std::ffi::c_void;
+type DispatchQueue = *mut std::ffi::c_void;
 type IoConnect = u32;
 type IoObject = u32;
 type IoService = u32;
@@ -64,6 +68,7 @@ const K_IO_MESSAGE_CAN_SYSTEM_SLEEP: Natural = 0xe0000270;
 const K_IO_MESSAGE_SYSTEM_WILL_SLEEP: Natural = 0xe0000280;
 const K_IO_MESSAGE_SYSTEM_WILL_POWER_ON: Natural = 0xe0000320;
 const K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON: Natural = 0xe0000300;
+static DISPLAY_GENERATION: AtomicU32 = AtomicU32::new(0);
 static POWER_ROOT_PORT: AtomicU32 = AtomicU32::new(0);
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -102,6 +107,17 @@ type IoServiceInterestCallback =
     unsafe extern "C" fn(*mut std::ffi::c_void, IoService, Natural, *mut std::ffi::c_void);
 
 unsafe extern "C" {
+    fn dispatch_queue_create(
+        label: *const std::ffi::c_char,
+        attr: *const std::ffi::c_void,
+    ) -> DispatchQueue;
+    fn dispatch_sync_f(
+        queue: DispatchQueue,
+        context: *mut std::ffi::c_void,
+        work: extern "C" fn(*mut std::ffi::c_void),
+    );
+    fn dispatch_release(queue: DispatchQueue);
+    fn dlclose(handle: *mut std::ffi::c_void) -> i32;
     fn dlopen(path: *const std::ffi::c_char, mode: i32) -> *mut std::ffi::c_void;
     fn dlsym(
         handle: *mut std::ffi::c_void,
@@ -119,17 +135,15 @@ unsafe extern "C" {
     ) -> IoConnect;
     fn IOAllowPowerChange(kernel_port: IoConnect, notification_id: isize) -> IoReturn;
     fn IODeregisterForSystemPower(notifier: *mut IoObject) -> IoReturn;
-    fn IONotificationPortGetRunLoopSource(notify: IoNotificationPortRef) -> CFRunLoopSourceRef;
+    fn IOServiceClose(connect: IoConnect) -> IoReturn;
+    fn IONotificationPortSetDispatchQueue(notify: IoNotificationPortRef, queue: DispatchQueue);
     fn IONotificationPortDestroy(notify: IoNotificationPortRef);
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(value: *const std::ffi::c_void);
-    fn CFRunLoopGetCurrent() -> CFRunLoopRef;
-    fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
-    fn CFRunLoopRun();
-    static kCFRunLoopDefaultMode: CFStringRef;
+
 }
 
 const RTLD_LAZY: i32 = 0x1;
@@ -394,6 +408,7 @@ enum ClamshellState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GuardAction {
     None,
+    Recheck,
     RestoreInternal,
 }
 
@@ -447,24 +462,27 @@ struct PowerEventRegistration {
     notification_port: IoNotificationPortRef,
     notifier: IoObject,
     root_port: IoConnect,
-    registered: bool,
+    queue: DispatchQueue,
 }
 
 impl Drop for PowerEventRegistration {
     fn drop(&mut self) {
+        extern "C" fn drained(_: *mut std::ffi::c_void) {}
         unsafe {
-            if self.registered {
-                let _ = IODeregisterForSystemPower(&mut self.notifier);
+            if self.notifier != 0 {
+                IODeregisterForSystemPower(&mut self.notifier);
             }
             if !self.notification_port.is_null() {
                 IONotificationPortDestroy(self.notification_port);
             }
-            if !self.sender.is_null() {
-                drop(Box::from_raw(self.sender));
+            // Finish any callback already using the sender or root connection.
+            dispatch_sync_f(self.queue, std::ptr::null_mut(), drained);
+            if self.root_port != 0 {
+                POWER_ROOT_PORT.store(0, Ordering::SeqCst);
+                IOServiceClose(self.root_port);
             }
-        }
-        if self.root_port != 0 {
-            POWER_ROOT_PORT.store(0, Ordering::SeqCst);
+            drop(Box::from_raw(self.sender));
+            dispatch_release(self.queue);
         }
     }
 }
@@ -540,9 +558,35 @@ fn run() -> AppResult<()> {
         // Internal-only: fresh-process probe classifying the online display list into
         // external_present / builtin_present, reported on stdout with exit 0. Same
         // stale-snapshot rationale as __probe-builtin-active (see display_presence).
+        "__probe-guard-presence" => {
+            let loss_arg = args.next().ok_or("missing loss list")?;
+            let lost = loss_arg
+                .split(',')
+                .filter(|id| !id.is_empty())
+                .map(str::parse)
+                .collect::<Result<Vec<u32>, _>>()?;
+            let targets = args
+                .map(|row| parse_target_line(&row).ok_or("invalid guard identity"))
+                .collect::<Result<Vec<_>, _>>()?;
+            let (external, builtin, saved) = current_guard_presence(Some(&targets), &lost)?;
+            println!("{} {} {saved:?}", u8::from(external), u8::from(builtin));
+        }
         "__probe-display-presence" => {
-            let (external, builtin) = classify_online_presence();
+            let (external, builtin) = classify_online_presence()?;
             println!("external={} builtin={}", external as u8, builtin as u8);
+        }
+        "__enable-recovery-panel" => {
+            let id: CGDirectDisplayID =
+                args.next().ok_or("missing recovery display id")?.parse()?;
+            if args.next().is_some() {
+                return Err("unexpected recovery arguments".into());
+            }
+            // Contextual IDs can be reused. A disabled built-in may be absent
+            // from this fresh list; an ID currently driving an external is unsafe.
+            if online_display_ids().contains(&id) && !display_is_builtin(id) {
+                return Err(format!("display {id} now belongs to an online external").into());
+            }
+            set_native_display_enabled(id, true, ActionMode::Execute, false)?;
         }
         "install-guard" => install_guard(args.collect())?,
         "uninstall-guard" => uninstall_guard(args.collect())?,
@@ -613,15 +657,105 @@ fn require_graphics_session() -> AppResult<()> {
     Ok(())
 }
 
-struct FailedReconcile {
-    activity: Vec<(CGDirectDisplayID, bool)>,
-    retry_at: Instant,
+#[derive(Debug, PartialEq, Eq)]
+struct DisplayActivity {
+    layout: Vec<(CGDirectDisplayID, bool)>,
+    links: Option<Vec<(u64, u32)>>,
+    wake_pending: bool,
+    wake_hold: bool,
 }
 
-impl FailedReconcile {
-    fn waiting(&self, activity: &[(CGDirectDisplayID, bool)], now: Instant) -> bool {
-        self.activity == activity && now < self.retry_at
+impl DisplayActivity {
+    fn read() -> Self {
+        Self {
+            layout: online_display_activity(),
+            links: physical_link::activity_hint(),
+            wake_pending: !matches!(pending_wake_restore(), Ok(None))
+                || !matches!(pending_internal_recovery(), Ok(false)),
+            wake_hold: !matches!(wake_auto_disable_hold(), Ok(false)),
+        }
     }
+    fn waiting_for_target(&self, ui: &ParsedDisplayplacer, targets: &[MonitorTarget]) -> bool {
+        ui.displays
+            .iter()
+            .any(|d| d.is_internal() && d.is_enabled())
+            && self.links.iter().flatten().any(|(_, serial)| {
+                targets
+                    .iter()
+                    .any(|t| hardware_serial(t.serial_id.as_deref()) == Some(*serial))
+                    && !ui.displays.iter().any(|d| {
+                        !d.remembered_absent
+                            && d.is_enabled()
+                            && hardware_serial(d.serial_id.as_deref()) == Some(*serial)
+                    })
+            })
+    }
+}
+
+struct ReconcileDeadline {
+    activity: DisplayActivity,
+    next: Instant,
+}
+
+impl ReconcileDeadline {
+    fn due(&self, activity: &DisplayActivity, now: Instant) -> bool {
+        self.activity != *activity || now >= self.next
+    }
+}
+
+// Keep the last removal or arrival for each display. A trailing mode or
+// geometry notification cannot cancel a physical removal in the same burst.
+fn record_display_change(
+    changes: &mut BTreeMap<CGDirectDisplayID, DisplayChange>,
+    change: DisplayChange,
+) {
+    if let Some(previous) = changes.get(&change.display) {
+        let physical_remove = previous.flags & K_CG_DISPLAY_REMOVE_FLAG != 0;
+        let physical_add =
+            previous.flags & K_CG_DISPLAY_ADD_FLAG != 0 && !previous.is_display_loss();
+        if (physical_remove && !confirms_reconnect(change, previous.flags))
+            || (physical_add
+                && !change.is_display_loss()
+                && change.flags & K_CG_DISPLAY_ADD_FLAG == 0)
+        {
+            return;
+        }
+    }
+    if change.is_display_loss()
+        || change.flags & (K_CG_DISPLAY_ADD_FLAG | K_CG_DISPLAY_ENABLED_FLAG) != 0
+    {
+        changes.insert(change.display, change);
+    } else {
+        changes.entry(change.display).or_insert(change);
+    }
+}
+
+fn confirms_reconnect(change: DisplayChange, lost_flags: CGDisplayChangeSummaryFlags) -> bool {
+    !change.is_display_loss()
+        && (change.flags & K_CG_DISPLAY_ADD_FLAG != 0
+            || (lost_flags & K_CG_DISPLAY_REMOVE_FLAG == 0
+                && change.flags & K_CG_DISPLAY_ENABLED_FLAG != 0))
+}
+
+fn external_losses(changes: &BTreeMap<CGDirectDisplayID, DisplayChange>) -> Vec<CGDirectDisplayID> {
+    let mut losses = changes
+        .values()
+        .filter(|change| change.is_display_loss())
+        .peekable();
+    if losses.peek().is_none() {
+        return Vec::new();
+    }
+    let builtin = remembered_internal_display_id().ok().flatten();
+    losses
+        .filter(|change| {
+            display_loss_restore_action_for_change(
+                **change,
+                builtin,
+                display_is_builtin(change.display),
+            ) == AutoWatchAction::RestoredInternal
+        })
+        .map(|change| change.display)
+        .collect()
 }
 
 fn interactive_mode() -> AppResult<()> {
@@ -644,31 +778,21 @@ fn interactive_mode() -> AppResult<()> {
     let mut selected = 0usize;
     let mut show_help = false;
     let notifications_ready = event_status.is_none() && power_status.is_none();
-    let mut settled_activity = Vec::new();
-    let mut failed_reconcile: Option<FailedReconcile> = None;
+    let mut last_check: Option<ReconcileDeadline> = None;
+    let mut settle_at: Option<Instant> = None;
     let mut unconfirmed_losses = BTreeMap::new();
     let mut status = event_status
         .or(power_status)
         .unwrap_or_else(|| "ready".to_string());
-    let mut parsed = load_display_state_for_ui(&mut selected, &mut status);
+    let mut parsed = if targets.is_empty() {
+        load_display_state_for_ui(&mut selected, &mut status)
+    } else {
+        let result = reconcile_ui_layout(&targets, &BTreeMap::new());
+        finish_ui_reconcile(result, None, &mut selected, &mut status).0
+    };
     let mut width = terminal::size()
         .map(|(columns, _)| columns as usize)
         .unwrap_or(100);
-
-    if !targets.is_empty() {
-        match apply_interactive_display_recovery(&targets, ActionMode::Execute, false, false) {
-            Ok(AutoWatchAction::DisabledInternal) => {
-                status = "auto target matched; internal disabled".to_string();
-                parsed = load_display_state_for_ui(&mut selected, &mut status);
-            }
-            Ok(AutoWatchAction::RestoredInternal) => {
-                status = "internal restore requested".to_string();
-                parsed = load_display_state_for_ui(&mut selected, &mut status);
-            }
-            Ok(AutoWatchAction::None) => {}
-            Err(error) => status = format!("auto watch failed: {error}"),
-        }
-    }
 
     render_interactive(parsed.as_ref(), &targets, selected, &status, width)?;
 
@@ -792,45 +916,37 @@ fn interactive_mode() -> AppResult<()> {
         }
 
         let mut reconcile = false;
-        while let Ok(event) = watch_rx.try_recv() {
+        let mut changes = BTreeMap::new();
+        for event in watch_rx.try_iter() {
             match event {
-                WatchEvent::DisplayChanged(change) => {
-                    if change.is_display_loss() {
-                        *unconfirmed_losses.entry(change.display).or_insert(0) |= change.flags;
-                    } else if change.flags & (K_CG_DISPLAY_ADD_FLAG | K_CG_DISPLAY_ENABLED_FLAG)
-                        != 0
-                    {
-                        unconfirmed_losses.remove(&change.display);
-                    }
-                    log_event(&format!(
-                        "display-change: display={} flags={:#x} loss={}",
-                        change.display,
-                        change.flags,
-                        change.is_display_loss()
-                    ));
-                    should_refresh = true;
-                    match apply_interactive_display_recovery_for_change(
-                        &targets,
-                        change,
-                        ActionMode::Execute,
-                        false,
-                        false,
-                    ) {
-                        Ok(AutoWatchAction::DisabledInternal) => {
-                            status = "auto target matched; internal disabled".to_string()
-                        }
-                        Ok(AutoWatchAction::RestoredInternal) => {
-                            status = "internal restore requested".to_string()
-                        }
-                        Ok(AutoWatchAction::None) => status = "display change detected".to_string(),
-                        Err(error) => status = format!("display recovery failed: {error}"),
-                    }
-                    needs_render = true;
-                }
+                WatchEvent::DisplayChanged(change) => record_display_change(&mut changes, change),
                 WatchEvent::Reconcile => reconcile = true,
             }
         }
+        for change in changes.values() {
+            if change.is_display_loss() {
+                *unconfirmed_losses.entry(change.display).or_default() |= change.flags;
+            } else if unconfirmed_losses
+                .get(&change.display)
+                .is_some_and(|flags| confirms_reconnect(*change, *flags))
+            {
+                unconfirmed_losses.remove(&change.display);
+            }
+            log_event(&format!(
+                "display-change: display={} flags={:#x} loss={}",
+                change.display,
+                change.flags,
+                change.is_display_loss()
+            ));
+        }
 
+        // A queued wake or layout refresh must not delay a real removal.
+        let losses = external_losses(&changes);
+        let loss_result = (!losses.is_empty()).then(|| {
+            restore_after_display_losses(&losses, ActionMode::Execute, false)
+                .map(|action| (action, None))
+        });
+        let mut woke = false;
         while let Ok(event) = power_rx.try_recv() {
             should_refresh = true;
             match event {
@@ -839,6 +955,7 @@ fn interactive_mode() -> AppResult<()> {
                     status = "power event: system-will-power-on".to_string();
                 }
                 PowerEvent::SystemHasPoweredOn => {
+                    woke = true;
                     let reason = "system-has-powered-on";
                     match run_wake_recovery_once(reason, ActionMode::Execute, false) {
                         Ok(()) => status = format!("power event reconciled: {reason}"),
@@ -849,74 +966,91 @@ fn interactive_mode() -> AppResult<()> {
             needs_render = true;
         }
 
-        if should_refresh {
-            // Recheck after input, hotplug, or wake settles, even if a timer tick
-            // was queued during recovery.
-            settled_activity.clear();
-            failed_reconcile = None;
-        } else if reconcile {
-            // Only skip an idle timer tick after a fresh recovery check found
-            // nothing to do. Unplug and wake must always take their fresh paths:
-            // the process-local CoreGraphics view can be stale after sleep.
-            let activity = if notifications_ready
-                && unconfirmed_losses.is_empty()
-                && matches!(pending_wake_restore(), Ok(None))
-                && (targets.is_empty() || matches!(wake_auto_disable_hold(), Ok(false)))
+        let now = Instant::now();
+        let topology_event = !changes.is_empty() || woke;
+        let short_retry = settle_at.is_some_and(|deadline| now >= deadline);
+        if topology_event || short_retry || (reconcile && !should_refresh) {
+            let mut activity = DisplayActivity::read();
+            // A missed registry read is not a physical transition. This last
+            // signature is only a scheduling hint; each safety decision still
+            // verifies the live screens. An actual empty link set stays empty.
+            if activity.links.is_none()
+                && let Some(last) = &last_check
             {
-                online_display_activity()
-            } else {
-                Vec::new()
-            };
-            let waiting = failed_reconcile
+                activity.links.clone_from(&last.activity.links);
+            }
+            let changed = last_check
                 .as_ref()
-                .is_some_and(|failed| failed.waiting(&activity, Instant::now()));
-            if !waiting && (activity.is_empty() || activity != settled_activity) {
-                failed_reconcile = None;
-                settled_activity.clear();
-                should_refresh = true;
-                match apply_interactive_display_recovery(
-                    &targets,
-                    ActionMode::Execute,
-                    false,
-                    false,
-                ) {
-                    Ok(AutoWatchAction::DisabledInternal) => {
-                        status = "auto target reconciled; internal disabled".to_string()
-                    }
-                    Ok(AutoWatchAction::RestoredInternal) => {
-                        status = "internal restore requested".to_string()
-                    }
-                    Ok(AutoWatchAction::None) => {
-                        settled_activity = activity;
-                        status = "periodic reconcile".to_string();
-                    }
-                    Err(error) => {
-                        // Keep the initial recovery attempts. A new hardware/power
-                        // event bypasses this delay even if the layout looks unchanged.
-                        failed_reconcile = Some(FailedReconcile {
-                            activity,
-                            retry_at: Instant::now()
-                                + Duration::from_secs(DEFAULT_GUARD_INTERVAL_SECS),
+                .is_none_or(|last| last.activity != activity);
+            if topology_event
+                || short_retry
+                || last_check
+                    .as_ref()
+                    .is_none_or(|last| last.due(&activity, now))
+            {
+                let result = if let Some(result) = loss_result {
+                    result
+                } else if !woke
+                    && !changes.is_empty()
+                    && changes.values().all(|c| c.is_display_loss())
+                {
+                    // Disabling the built-in emits its own removal callback.
+                    Ok((AutoWatchAction::None, None))
+                } else {
+                    // If a new physical entry matches this screen's serial, a
+                    // missed add notification must not leave it marked removed.
+                    if let (Some(previous), Some(current), Some(ui)) = (
+                        last_check
+                            .as_ref()
+                            .and_then(|c| c.activity.links.as_deref()),
+                        activity.links.as_deref(),
+                        parsed.as_ref(),
+                    ) {
+                        unconfirmed_losses.retain(|id, _| {
+                            !ui.displays.iter().any(|d| {
+                                d.contextual_display_id() == Some(*id)
+                                    && newly_connected(d, previous, current)
+                            })
                         });
-                        status = format!("display recovery failed: {error}");
                     }
+                    reconcile_ui_layout(&targets, &unconfirmed_losses)
+                };
+                let succeeded;
+                (parsed, succeeded) =
+                    finish_ui_reconcile(result, parsed, &mut selected, &mut status);
+                if succeeded && let Some(ui) = &parsed {
+                    unconfirmed_losses
+                        .retain(|id, flags| ui.still_reports_lost_display(*id, *flags));
                 }
+                let settled = succeeded
+                    && notifications_ready
+                    && unconfirmed_losses.is_empty()
+                    && !activity.wake_pending
+                    && !activity.wake_hold
+                    && parsed.as_ref().is_some_and(|ui| {
+                        ui.matches_idle_layout(&activity.layout, &targets)
+                            && !activity.waiting_for_target(ui, &targets)
+                    });
+                let completed = Instant::now();
+                // A single short follow-up handles partially published identities
+                // after an attach. Unchanged ghost IDs or failed probes back off.
+                settle_at = (topology_event || changed).then(|| completed + Duration::from_secs(1));
+                let interval = if settled {
+                    Duration::from_secs(300)
+                } else {
+                    Duration::from_secs(DEFAULT_GUARD_INTERVAL_SECS)
+                };
+                last_check = Some(ReconcileDeadline {
+                    activity,
+                    next: completed + interval,
+                });
+                should_refresh = false;
+                needs_render = true;
             }
         }
-
         if should_refresh {
             parsed = load_display_state_for_ui(&mut selected, &mut status);
-            if let Some(ui) = &parsed {
-                // A fresh list can still describe the old layout during unplug.
-                // Keep polling until the reported loss is visible or the panel returns.
-                unconfirmed_losses.retain(|id, flags| ui.still_reports_lost_display(*id, *flags));
-            }
-            if !parsed
-                .as_ref()
-                .is_some_and(|ui| ui.matches_idle_layout(&settled_activity, &targets))
-            {
-                settled_activity.clear();
-            }
+            last_check = None;
             needs_render = true;
         }
 
@@ -987,6 +1121,108 @@ fn render_help() -> AppResult<()> {
     Ok(())
 }
 
+fn hardware_serial(text: Option<&str>) -> Option<u32> {
+    text?
+        .strip_prefix('s')?
+        .parse::<u32>()
+        .ok()
+        .filter(|n| *n != 0 && *n != u32::MAX)
+}
+
+fn newly_connected(display: &Display, previous: &[(u64, u32)], current: &[(u64, u32)]) -> bool {
+    hardware_serial(display.serial_id.as_deref()).is_some_and(|serial| {
+        current
+            .iter()
+            .any(|link| link.1 == serial && !previous.contains(link))
+    })
+}
+
+fn reconcile_ui_layout(
+    targets: &[MonitorTarget],
+    losses: &BTreeMap<CGDirectDisplayID, CGDisplayChangeSummaryFlags>,
+) -> AppResult<(AutoWatchAction, Option<ParsedDisplayplacer>)> {
+    let raw = match load_displayplacer_for_auto_watch(ActionMode::Execute, false)? {
+        Ok(parsed) => parsed,
+        Err(action) => return Ok((action, None)),
+    };
+    remember_internal(&raw);
+    // A new process can still list an external as active just after its removal.
+    // Never use these rows as evidence to switch the recovered internal off.
+    let stale: Vec<_> = raw
+        .displays
+        .iter()
+        .filter(|d| !d.is_internal())
+        .filter_map(|d| d.contextual_display_id())
+        .filter(|id| {
+            losses
+                .get(id)
+                .is_some_and(|flags| raw.still_reports_lost_display(*id, *flags))
+        })
+        .collect();
+    let mut filtered;
+    let layout = if stale.is_empty() {
+        &raw
+    } else {
+        filtered = raw.clone();
+        filtered.displays.retain(|d| {
+            !d.contextual_display_id()
+                .is_some_and(|id| stale.contains(&id))
+        });
+        &filtered
+    };
+    let action = if !stale.is_empty()
+        && !any_target_connected(layout, targets)
+        && !layout
+            .displays
+            .iter()
+            .any(|d| d.is_internal() && d.is_enabled())
+    {
+        restore_after_display_losses(&stale, ActionMode::Execute, false)?
+    } else if targets.is_empty() {
+        match no_enabled_display_safety_action_for_state(layout) {
+            AutoWatchAction::RestoredInternal => {
+                restore_internal_safety(ActionMode::Execute, false)?
+            }
+            _ => AutoWatchAction::None,
+        }
+    } else {
+        apply_watch_targets_from_snapshot(layout, targets, ActionMode::Execute, false, false)?
+    };
+    Ok((action, (action == AutoWatchAction::None).then_some(raw)))
+}
+
+fn finish_ui_reconcile(
+    result: AppResult<(AutoWatchAction, Option<ParsedDisplayplacer>)>,
+    previous: Option<ParsedDisplayplacer>,
+    selected: &mut usize,
+    status: &mut String,
+) -> (Option<ParsedDisplayplacer>, bool) {
+    match result {
+        Ok((_, Some(raw))) => (
+            Some(prepare_display_state_for_ui(raw, selected, status)),
+            true,
+        ),
+        // The safety path spent its probe budget. Keep the previous view
+        // until the scheduled recheck instead of starting another child now.
+        Ok((AutoWatchAction::None, None)) => (previous, false),
+        Err(error) => {
+            *status = format!("display recovery failed: {error}");
+            (previous, false)
+        }
+        Ok((action, None)) => {
+            *status = match action {
+                AutoWatchAction::DisabledInternal => "auto target matched; internal disabled",
+                AutoWatchAction::RestoredInternal => "internal restore requested",
+                AutoWatchAction::None => unreachable!(),
+            }
+            .into();
+            let layout = load_display_state_for_ui(selected, status);
+            let fresh = layout.is_some();
+            (layout.or(previous), fresh)
+        }
+    }
+}
+
 fn load_display_state_for_ui(
     selected: &mut usize,
     status: &mut String,
@@ -994,24 +1230,26 @@ fn load_display_state_for_ui(
     match load_displayplacer() {
         Ok(parsed) => {
             remember_internal(&parsed);
-            let mut parsed = parsed;
-            match merge_remembered_displays(parsed.displays.clone()) {
-                Ok(displays) => parsed.displays = displays,
-                Err(error) => *status = format!("failed to merge remembered displays: {error}"),
-            }
-
-            if parsed.displays.is_empty() {
-                *selected = 0;
-            } else if *selected >= parsed.displays.len() {
-                *selected = parsed.displays.len() - 1;
-            }
-            Some(parsed)
+            Some(prepare_display_state_for_ui(parsed, selected, status))
         }
         Err(error) => {
             *status = format!("failed to read display state: {error}");
             None
         }
     }
+}
+
+fn prepare_display_state_for_ui(
+    mut parsed: ParsedDisplayplacer,
+    selected: &mut usize,
+    status: &mut String,
+) -> ParsedDisplayplacer {
+    match merge_remembered_displays(parsed.displays.clone()) {
+        Ok(displays) => parsed.displays = displays,
+        Err(error) => *status = format!("failed to merge remembered displays: {error}"),
+    }
+    *selected = (*selected).min(parsed.displays.len().saturating_sub(1));
+    parsed
 }
 
 fn render_interactive(
@@ -1503,7 +1741,7 @@ fn restore_internal_once(
     verbose: bool,
     attempts: u32,
 ) -> AppResult<()> {
-    detect_displays(mode, verbose)?;
+    redetect_for_recovery(mode, verbose)?;
     enable_internal_with_retry(display_id, attempts, mode, verbose)?;
 
     if displayplacer_fallback {
@@ -1568,7 +1806,7 @@ fn enable_internal_with_retry(
     for attempt in 1..=attempts.max(1) {
         if attempt > 1 {
             thread::sleep(INTERNAL_RESTORE_RETRY_DELAY);
-            let _ = detect_displays(mode, false);
+            let _ = redetect_for_recovery(mode, false);
         }
 
         if builtin_display_active() {
@@ -1579,20 +1817,36 @@ fn enable_internal_with_retry(
         }
 
         let live_builtin = current_builtin_display_id();
-        let remembered = remembered_internal_display_id()?;
+        let remembered = remembered_internal_display_id().unwrap_or_else(|error| {
+            log_event(&format!("restore-internal: cannot read remembered id: {error}; using live and fallback candidates"));
+            None
+        });
         let candidates = internal_restore_candidates(explicit, live_builtin, remembered);
         log_event(&format!(
             "restore-internal: attempt {attempt}/{attempts} candidates {candidates:?} (live={live_builtin:?} remembered={remembered:?})"
         ));
 
         for display_id in candidates {
-            match set_native_display_enabled(display_id, true, mode, verbose) {
+            let result = if explicit.is_some() {
+                set_native_display_enabled(display_id, true, mode, verbose)
+            } else {
+                native_recovery_call(
+                    &["__enable-recovery-panel", &display_id.to_string()],
+                    Duration::from_secs(10),
+                    verbose,
+                )
+            };
+            match result {
                 Ok(()) => {
                     if wait_for_builtin_active(INTERNAL_RESTORE_VERIFY_TIMEOUT) {
                         log_event(&format!(
                             "restore-internal: builtin active after enabling id {display_id}"
                         ));
-                        remember_contextual_display_id(display_id)?;
+                        if let Err(error) = remember_contextual_display_id(display_id) {
+                            log_event(&format!(
+                                "restore-internal: active id {display_id} could not be saved: {error}"
+                            ));
+                        }
                         return Ok(());
                     }
                     log_event(&format!(
@@ -1610,6 +1864,38 @@ fn enable_internal_with_retry(
     Err(last_error
         .unwrap_or_else(|| "internal restore did not enable the built-in display".to_string())
         .into())
+}
+
+// Private WindowServer calls may block through a lid or sleep transition. Each
+// recovery worker makes just one native call; the parent owns the deadline and
+// the durable recovery intent, and checks the panel after a late completion.
+fn native_recovery_call(arguments: &[&str], timeout: Duration, verbose: bool) -> AppResult<()> {
+    let executable = env::current_exe()?;
+    let output = run_command_with_timeout(
+        executable.to_str().ok_or("invalid executable path")?,
+        arguments,
+        timeout,
+    )?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} failed ({}): {}",
+            arguments[0],
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    if verbose {
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+    }
+    Ok(())
+}
+
+fn redetect_for_recovery(mode: ActionMode, verbose: bool) -> AppResult<()> {
+    if mode == ActionMode::DryRun {
+        return detect_displays(mode, verbose);
+    }
+    native_recovery_call(&["redetect-displays"], Duration::from_secs(4), verbose)
 }
 
 fn restore_display_id(
@@ -1776,60 +2062,131 @@ fn any_target_connected(parsed: &ParsedDisplayplacer, targets: &[MonitorTarget])
         .any(|display| targets.iter().any(|target| target.matches_display(display)))
 }
 
-// Resolve "is a saved auto-target connected?" from fresh reads of the targets file and
-// displayplacer. Any read failure (or no saved targets) returns false, so an unreadable or
-// confused system fails toward restore rather than suppressing a needed one.
-fn saved_target_connected() -> bool {
-    match load_targets() {
-        Ok(targets) if !targets.is_empty() => {
-            match load_displayplacer_with_timeout(Duration::from_secs(2)) {
-                Ok(parsed) => any_target_connected(&parsed, &targets),
-                Err(_) => false,
-            }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetPresence {
+    Connected,
+    Absent,
+    Unknown,
+}
+
+fn target_presence(
+    parsed: Option<&ParsedDisplayplacer>,
+    targets: Option<&[MonitorTarget]>,
+    lost: &[CGDirectDisplayID],
+    active: impl Fn(CGDirectDisplayID) -> bool,
+) -> TargetPresence {
+    let (Some(parsed), Some(targets)) = (parsed, targets) else {
+        return TargetPresence::Unknown;
+    };
+    // Remove notifications can arrive before the list drops its old rows.
+    // Only a different, identified, driven display can veto an explicit loss.
+    let mut unknown = parsed.displays.is_empty();
+    for display in parsed
+        .displays
+        .iter()
+        .filter(|d| !d.is_internal() && !d.remembered_absent)
+    {
+        if !display.has_stable_identity() && !targets.is_empty() {
+            unknown = true;
         }
-        _ => false,
+        if targets.iter().any(|t| t.matches_display(display))
+            && (lost.is_empty()
+                || (display.is_enabled()
+                    && display
+                        .contextual_display_id()
+                        .is_some_and(|id| !lost.contains(&id) && active(id))))
+        {
+            return TargetPresence::Connected;
+        }
+    }
+    if unknown {
+        TargetPresence::Unknown
+    } else {
+        TargetPresence::Absent
     }
 }
 
+fn corroborated_target(layout: TargetPresence, native: TargetPresence) -> TargetPresence {
+    match (layout, native) {
+        (TargetPresence::Connected, fresh) => fresh,
+        (TargetPresence::Absent, TargetPresence::Connected) => TargetPresence::Unknown,
+        _ => layout,
+    }
+}
+
+fn safety_targets(reason: &str, mode: ActionMode) -> Option<Vec<MonitorTarget>> {
+    load_targets()
+        .map(|mut targets| {
+            if let Err(err) = raw_watch::add_active(&mut targets, mode) {
+                log_event(&format!(
+                    "safety: reason={reason} raw watch targets unavailable: {err}"
+                ));
+            }
+            targets
+        })
+        .map_err(|err| {
+            log_event(&format!(
+                "safety: reason={reason} targets read failed: {err}"
+            ))
+        })
+        .ok()
+}
+
+fn restore_after_display_loss(
+    id: CGDirectDisplayID,
+    mode: ActionMode,
+    verbose: bool,
+) -> AppResult<AutoWatchAction> {
+    restore_after_display_losses(&[id], mode, verbose)
+}
+
+fn restore_after_display_losses(
+    ids: &[CGDirectDisplayID],
+    mode: ActionMode,
+    verbose: bool,
+) -> AppResult<AutoWatchAction> {
+    reconcile_safety("external-loss", ids, mode, verbose, None)
+}
+
 fn restore_internal_safety(mode: ActionMode, verbose: bool) -> AppResult<AutoWatchAction> {
-    // With the lid closed the panel cannot light up: every enable fails (err 1014) and
-    // during closed-lid sleep this path used to spam failing CGS transactions for hours,
-    // colliding with macOS's own reconfiguration. The guard restores once the lid opens.
-    if read_clamshell_state(verbose) == ClamshellState::Closed {
-        log_event("internal safety restore: skipped (clamshell closed)");
+    reconcile_safety("watch", &[], mode, verbose, None)
+}
+
+fn reconcile_safety(
+    reason: &str,
+    lost: &[CGDirectDisplayID],
+    mode: ActionMode,
+    verbose: bool,
+    failed_lookup: Option<Box<dyn std::error::Error>>,
+) -> AppResult<AutoWatchAction> {
+    let lid = read_clamshell_state(verbose);
+    if lid == ClamshellState::Closed {
         return Ok(AutoWatchAction::None);
     }
-
-    // A saved auto-target still connected (online, even in idle DPMS display-sleep where
-    // displayplacer reports it enabled:false) means the built-in is legitimately auto-off, not
-    // a no-display emergency. Skipping restore here stops this path spinning failing CGS
-    // enables (err 1014) against the disabled built-in every reconcile during idle — the real
-    // idle-heat source. Scoped to saved targets by identity, so a virtual/dummy/KVM panel left
-    // online after the real monitor unplugs does NOT block the restore, and a genuine unplug
-    // still recovers the built-in. Logged only in verbose mode to keep this steady state out
-    // of the persistent log. Distinct from the clamshell check: covers lid-open idle with the
-    // target attached.
-    if saved_target_connected() {
-        if verbose {
-            println!("internal safety restore: skipped (saved target connected)");
-        }
-        return Ok(AutoWatchAction::None);
-    }
-
-    if verbose {
-        println!("internal safety restore: redetect displays");
-    }
-    if let Err(error) = detect_displays(mode, verbose) {
-        if verbose {
-            eprintln!("warning: display redetection failed: {error}");
+    let _lock = recovery_mutation_lock(mode, reason);
+    let targets = safety_targets(reason, mode);
+    let check = SafetyCheck {
+        reason,
+        mode,
+        verbose,
+        lid,
+        targets: targets.as_deref(),
+        lost,
+    };
+    if !lost.is_empty() {
+        let presence = display_presence();
+        if matches!(presence, Ok((false, _))) {
+            if builtin_display_active() {
+                return Ok(AutoWatchAction::None);
+            }
+            return check.restore();
         }
     }
-
-    // Only the built-in panel is restored here. Enabling every remembered contextual id
-    // (as this once did) can silently power an external instead, because macOS reuses
-    // those ids across monitors and deep sleeps.
-    enable_internal_with_retry(None, INTERNAL_RESTORE_ATTEMPTS, mode, verbose)?;
-    Ok(AutoWatchAction::RestoredInternal)
+    let first = match failed_lookup {
+        Some(error) => Err(error),
+        None => load_displayplacer_with_timeout(BUILTIN_PROBE_TIMEOUT),
+    };
+    check.run(first).map(|(_, action)| action)
 }
 
 fn guard(args: Vec<String>) -> AppResult<()> {
@@ -1860,6 +2217,9 @@ fn guard(args: Vec<String>) -> AppResult<()> {
     if mode == ActionMode::Execute {
         require_graphics_session()?;
     }
+    if resume_pending_internal_recovery(&reason, mode, verbose)?.is_some() {
+        return Ok(());
+    }
     if pending_wake_restore()?.is_some() {
         run_wake_recovery_once(&reason, mode, verbose)
     } else {
@@ -1869,91 +2229,171 @@ fn guard(args: Vec<String>) -> AppResult<()> {
 
 fn run_internal_guard_once(reason: &str, mode: ActionMode, verbose: bool) -> AppResult<()> {
     let clamshell = read_clamshell_state(verbose);
-    let targets = load_targets().unwrap_or_default();
-    check_internal_guard(reason, mode, verbose, clamshell, &targets).map(|_| ())
+    check_internal_guard(reason, mode, verbose, clamshell).map(|_| ())
 }
 
 fn check_internal_guard(
     reason: &str,
     mode: ActionMode,
     verbose: bool,
-    clamshell: ClamshellState,
-    targets: &[MonitorTarget],
+    lid: ClamshellState,
 ) -> AppResult<Option<ParsedDisplayplacer>> {
+    if lid == ClamshellState::Closed {
+        return Ok(None);
+    }
+    let _lock = recovery_mutation_lock(mode, reason);
+    // An explicit watcher can start between the periodic guard's cache check
+    // and this writer lock. Read its live claims at the point of decision.
+    let targets = safety_targets(reason, mode);
+    let (layout, action) = SafetyCheck {
+        reason,
+        mode,
+        verbose,
+        lid,
+        targets: targets.as_deref(),
+        lost: &[],
+    }
+    .run(load_displayplacer_with_timeout(BUILTIN_PROBE_TIMEOUT))?;
     if verbose {
-        println!("guard: reason={reason}");
+        println!("guard: reason={reason} action={action:?}");
     }
+    Ok(layout)
+}
 
-    // Load displayplacer once (freshly, so it is phantom-safe): it refreshes the remembered
-    // built-in id, enriches the log, AND provides the stable-identity match for "is a saved
-    // auto-target still connected?".
-    let parsed = load_displayplacer_with_timeout(Duration::from_secs(2));
+struct SafetyCheck<'a> {
+    reason: &'a str,
+    mode: ActionMode,
+    verbose: bool,
+    lid: ClamshellState,
+    targets: Option<&'a [MonitorTarget]>,
+    lost: &'a [CGDirectDisplayID],
+}
 
-    // The decision asks two authoritative questions, neither of which is displayplacer's
-    // enabled flag:
-    //   * external_present = a SAVED auto-target is physically connected (identity match,
-    //     ignoring the DPMS enabled:false state). Scoped to saved targets so a virtual / dummy
-    //     / KVM panel left online after the real monitor unplugs cannot veto the restore
-    //     (round-2 review, I6), while a display-asleep real target still counts (no idle-heat).
-    //     A displayplacer/targets read failure reports absent -> fail toward restore.
-    //   * builtin_present = the built-in is enabled/online, from a fresh CoreGraphics probe.
-    //     CG online (not CGDisplayIsActive, and not displayplacer) reliably lists an
-    //     enabled-but-display-asleep built-in, so we neither wake it needlessly during laptop
-    //     idle nor confuse it with the auto-off (disabled) built-in, which leaves the list.
-    // A fresh probe/process is used throughout so a stale in-process snapshot cannot veto a
-    // restore (incident of 2026-07-14), and so an intentional auto-off / idle display-sleep (a
-    // real panel present) can never be confused with a black-screen emergency (no usable
-    // display) — the ambiguity that let this pair of failures oscillate across past fixes.
-    let external_present = parsed
-        .as_ref()
-        .map(|p| any_target_connected(p, targets))
-        .unwrap_or(false);
-    // The fresh child opens a WindowServer connection. Launch it only when the
-    // built-in can change the decision or a diagnostic needs the actual values.
-    let presence = std::cell::LazyCell::new(display_presence);
-    let action = internal_guard_action_for_state(clamshell, external_present, || presence.1);
-
-    if let Ok(parsed) = parsed.as_ref() {
-        if mode == ActionMode::Execute {
-            remember_internal(parsed);
-        }
-    } else if verbose {
-        if let Err(error) = parsed.as_ref() {
-            eprintln!("warning: guard displayplacer state unavailable: {error}");
-        }
-    }
-
-    // Log the actionable cases only: every restore (the signal for diagnosing a stuck-off
-    // built-in) and any displayplacer read failure. A healthy auto-off (target connected,
-    // built-in off) is the steady state and must not spam the log every 30s. cg_external_online
-    // is logged as a cross-check: online-but-not-a-saved-target means a virtual/dummy/other
-    // panel the guard is correctly ignoring.
-    if action == GuardAction::RestoreInternal
-        || parsed.is_err()
-        || reason.starts_with("system-")
-        || reason.starts_with("wake-")
-    {
-        let (cg_external_online, builtin_present) = *presence;
-        log_event(&format!(
-            "guard: reason={reason} clamshell={clamshell:?} target_connected={external_present} cg_external_online={cg_external_online} builtin_present={builtin_present} displayplacer={} action={action:?}",
-            if parsed.is_ok() { "ok" } else { "unavailable" }
-        ));
-    }
-
-    match action {
-        GuardAction::None => {
-            if verbose {
-                println!("guard: no internal restore needed");
+impl SafetyCheck<'_> {
+    fn run(
+        &self,
+        mut layout: AppResult<ParsedDisplayplacer>,
+    ) -> AppResult<(Option<ParsedDisplayplacer>, AutoWatchAction)> {
+        let mut recovered_targets = None;
+        let mut attempt = 1;
+        loop {
+            let targets = self.targets.or(recovered_targets.as_deref());
+            let target = target_presence(layout.as_ref().ok(), targets, self.lost, display_active);
+            if let Err(err) = &layout {
+                log_event(&format!(
+                    "safety: reason={} attempt={attempt} target={target:?} displayplacer list failed: {err}",
+                    self.reason
+                ));
             }
-        }
-        GuardAction::RestoreInternal => {
-            if verbose {
-                println!("guard: restoring internal display");
+            if let Ok(parsed) = &layout {
+                if target == TargetPresence::Unknown {
+                    log_event(&format!(
+                        "safety: reason={} attempt={attempt} target identity unavailable",
+                        self.reason
+                    ));
+                }
+                if self.mode == ActionMode::Execute {
+                    remember_internal(parsed);
+                }
             }
-            restore_internal_only_safety(mode, verbose, INTERNAL_RESTORE_ATTEMPTS)?;
+            // A saved row from displayplacer can outlive an unplug. Corroborate it
+            // against the current desktop's identities. A new one-shot launchd guard
+            // already has a fresh CoreGraphics view; a long-lived watcher needs a child.
+            // Saved configurations support the same monitor re-enumerating with a new
+            // UUID and its original serial. Corroborate the UUID in this candidate
+            // snapshot, not an older UUID persisted when it was first selected.
+            let candidates = if target == TargetPresence::Connected {
+                layout.as_ref().ok().zip(targets).map(|(parsed, targets)| {
+                    parsed
+                        .displays
+                        .iter()
+                        .filter(|d| {
+                            !d.remembered_absent && targets.iter().any(|t| t.matches_display(d))
+                        })
+                        .filter_map(MonitorTarget::from_display)
+                        .collect::<Vec<_>>()
+                })
+            } else {
+                None
+            };
+            let identities = candidates.as_deref().or(targets);
+            let observed = if self.reason == "launchd" {
+                current_guard_presence(identities, self.lost)
+            } else {
+                fresh_guard_presence(identities.unwrap_or_default(), self.lost)
+            };
+            let (external, builtin_online, native_target) = match observed {
+                Ok((external, builtin, saved)) => (Some(external), builtin, saved),
+                Err(err) => {
+                    log_event(&format!(
+                        "safety: reason={} fresh display presence failed: {err}",
+                        self.reason
+                    ));
+                    (None, false, TargetPresence::Unknown)
+                }
+            };
+            let original_target = target;
+            let target = corroborated_target(target, native_target);
+            if target != original_target {
+                log_event(&format!(
+                    "safety: reason={} layout_target={original_target:?} native_target={native_target:?} external_online={external:?}",
+                    self.reason
+                ));
+            }
+            let require_active = !self.lost.is_empty()
+                || (original_target == TargetPresence::Connected && target != original_target);
+            let builtin = builtin_online && (!require_active || builtin_display_active());
+            let presence = (external, builtin);
+            match internal_guard_action_for_state(
+                self.lid,
+                target,
+                || presence,
+                !self.lost.is_empty(),
+                attempt,
+            ) {
+                GuardAction::None => return Ok((layout.ok(), AutoWatchAction::None)),
+                GuardAction::Recheck => {
+                    // The physical transport identifies the saved screen even if the desktop
+                    // enumerator failed. An arbitrary online screen or a cache cannot veto rescue.
+                    if presence.0 == Some(true)
+                        && targets.is_some_and(periodic_guard::live_saved_link)
+                    {
+                        log_event(&format!(
+                            "safety: reason={} retained external-only layout; saved physical link confirmed",
+                            self.reason
+                        ));
+                        return Ok((None, AutoWatchAction::None));
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                    if targets.is_none() {
+                        recovered_targets = safety_targets(self.reason, self.mode);
+                    }
+                    layout = load_displayplacer_with_timeout(BUILTIN_PROBE_TIMEOUT);
+                    attempt += 1;
+                    continue;
+                }
+                GuardAction::RestoreInternal => {}
+            }
+            log_event(&format!(
+                "safety: reason={} attempt={attempt} target={target:?} external_online={:?} lost={:?} action=RestoreInternal",
+                self.reason, presence.0, self.lost
+            ));
+            let action = self.restore()?;
+            return Ok((layout.ok(), action));
         }
     }
-    Ok(parsed.ok())
+
+    fn restore(&self) -> AppResult<AutoWatchAction> {
+        // The lid may have closed during state queries or while another writer finished.
+        if read_clamshell_state(self.verbose) == ClamshellState::Closed {
+            return Ok(AutoWatchAction::None);
+        }
+        if !self.lost.is_empty() && self.mode == ActionMode::Execute {
+            mark_external_loss_auto_disable_hold();
+        }
+        restore_internal_only_safety(self.mode, self.verbose, INTERNAL_RESTORE_ATTEMPTS)?;
+        Ok(AutoWatchAction::RestoredInternal)
+    }
 }
 
 // A clamshell wake is different from periodic idle reconciliation: after the lid is opened,
@@ -1973,9 +2413,9 @@ fn wake_recovery_action_for_state(
     }
 }
 
-fn lock_wake_recovery() -> io::Result<fs::File> {
+fn try_lock_display_mutation() -> io::Result<fs::File> {
     let path =
-        support_file_path("wake-recovery.lock").map_err(|e| io::Error::other(e.to_string()))?;
+        support_file_path(automatic_off::LOCK_NAME).map_err(|e| io::Error::other(e.to_string()))?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1989,22 +2429,36 @@ fn lock_wake_recovery() -> io::Result<fs::File> {
     Ok(file)
 }
 
-fn run_wake_recovery_once(reason: &str, mode: ActionMode, verbose: bool) -> AppResult<()> {
-    // A process exit releases the lock so the next guard interval can retry.
-    let _lock = if mode == ActionMode::Execute {
-        match lock_wake_recovery() {
-            Ok(file) => Some(file),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+// The independent guard can still rescue the panel if a stuck interactive process
+// holds the lock. Automatic off always requires the lock and fresh evidence.
+fn recovery_mutation_lock(mode: ActionMode, reason: &str) -> Option<fs::File> {
+    if mode == ActionMode::DryRun {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match try_lock_display_mutation() {
+            Ok(file) => return Some(file),
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(50));
+            }
             Err(error) => {
                 log_event(&format!(
-                    "wake-recovery: cannot lock concurrent recovery: {error}"
+                    "safety: reason={reason} mutation lock unavailable after bounded wait: {error}; checking for an emergency restore"
                 ));
-                None
+                return None;
             }
         }
-    } else {
-        None
-    };
+    }
+}
+
+fn run_wake_recovery_once(reason: &str, mode: ActionMode, verbose: bool) -> AppResult<()> {
+    if resume_pending_internal_recovery(reason, mode, verbose)?.is_some() {
+        return Ok(());
+    }
+    let _lock = recovery_mutation_lock(mode, reason);
     let clamshell = read_clamshell_state(verbose);
     let mut pending = pending_wake_restore()?;
     let wake = periodic_guard::Wake::read();
@@ -2044,11 +2498,40 @@ fn run_wake_recovery_once(reason: &str, mode: ActionMode, verbose: bool) -> AppR
         log_event(&format!(
             "wake-recovery: reason={reason} clamshell={clamshell:?} pending={pending:?} wake_reason_lid={wake_reason_lid} action=normal-guard"
         ));
-        let result = run_internal_guard_once(reason, mode, verbose);
-        if result.is_ok() && mode == ActionMode::Execute {
+        let targets = safety_targets(reason, mode);
+        SafetyCheck {
+            reason,
+            mode,
+            verbose,
+            lid: clamshell,
+            targets: targets.as_deref(),
+            lost: &[],
+        }
+        .run(load_displayplacer_with_timeout(BUILTIN_PROBE_TIMEOUT))?;
+        if mode == ActionMode::Execute {
             clear_pending_wake_restore()?;
         }
-        return result;
+        return Ok(());
+    }
+
+    // After sleep WindowServer can retain an active-looking row for an unplugged
+    // screen. Skipping recovery requires both a freshly driven saved display and
+    // live physical-link evidence for that same monitor.
+    if mode == ActionMode::Execute
+        && clamshell == ClamshellState::Open
+        && safety_targets(reason, mode)
+            .as_deref()
+            .is_some_and(periodic_guard::verified_active_saved_target)
+    {
+        clear_wake_auto_disable_hold()?;
+        clear_pending_wake_restore()?;
+        if let Some(wake) = wake {
+            wake.acknowledge();
+        }
+        log_event(&format!(
+            "wake-recovery: reason={reason} saved external active on verified physical link; cleared pending restore"
+        ));
+        return Ok(());
     }
 
     let builtin_active = if mode == ActionMode::DryRun {
@@ -2062,6 +2545,9 @@ fn run_wake_recovery_once(reason: &str, mode: ActionMode, verbose: bool) -> AppR
     ));
 
     if action == GuardAction::RestoreInternal {
+        if read_clamshell_state(verbose) == ClamshellState::Closed {
+            return Ok(());
+        }
         restore_internal_only_safety(mode, verbose, INTERNAL_RESTORE_ATTEMPTS)?;
     }
 
@@ -2084,7 +2570,33 @@ fn run_wake_recovery_once(reason: &str, mode: ActionMode, verbose: bool) -> AppR
 }
 
 fn restore_internal_only_safety(mode: ActionMode, verbose: bool, attempts: u32) -> AppResult<()> {
-    let native_error = restore_internal_once(None, mode, false, verbose, attempts)
+    if mode == ActionMode::DryRun {
+        return perform_verified_internal_restore(mode, verbose, attempts);
+    }
+    let recover = || {
+        automatic_off::invalidate_pending_off();
+        perform_verified_internal_restore(mode, verbose, attempts)
+    };
+    match support_file_path(PENDING_INTERNAL_RECOVERY) {
+        Ok(path) => with_internal_recovery_intent(&path, recover),
+        Err(error) => {
+            log_event(&format!("safety: cannot persist recovery intent: {error}"));
+            recover()
+        }
+    }
+}
+
+fn perform_verified_internal_restore(
+    mode: ActionMode,
+    verbose: bool,
+    attempts: u32,
+) -> AppResult<()> {
+    if let Err(error) = redetect_for_recovery(mode, verbose) {
+        log_event(&format!(
+            "restore-internal: display redetection failed: {error}; trying native enable"
+        ));
+    }
+    let native_error = enable_internal_with_retry(None, attempts, mode, verbose)
         .err()
         .map(|error| error.to_string());
     if let Some(error) = native_error.as_deref() {
@@ -2129,42 +2641,28 @@ fn restore_internal_only_safety(mode: ActionMode, verbose: bool, attempts: u32) 
     .into())
 }
 
-// The guard is a restore-only safety net with one job: never let the lid-open Mac sit with
-// no usable display, and never fight a legitimately-off built-in. Both reduce to: does the Mac
-// still have a usable panel the user can see?
-//
-//   * clamshell closed        -> None. Closed-lid clamshell/sleep use must not be disturbed.
-//   * a saved target is present -> None. The reason the built-in went auto-off is still
-//                                connected (lit, or merely in idle DPMS display-sleep), so the
-//                                off built-in is legitimate. Deferring here is what stops the
-//                                guard oscillating against the watcher's auto-off (the flicker)
-//                                and from waking displays during idle.
-//   * the built-in is present   -> None. It is enabled (possibly display-asleep); nothing to
-//                                restore, and re-enabling it would needlessly wake it.
-//   * otherwise (lid open, no saved target connected, built-in absent/disabled) ->
-//     RestoreInternal. The true black-screen case, and the fail-open case: a probe that cannot
-//     confirm a panel reports it absent, so an unreadable or confused system still recovers the
-//     built-in instead of stranding the user.
-//
-// `external_present` is "a SAVED auto-target is connected" (stable-identity match against a
-// fresh displayplacer read, ignoring the DPMS enabled flag) — NOT a bare "any non-builtin
-// panel is online" count, so a virtual / dummy / KVM display left online after the real
-// monitor unplugs cannot suppress the restore (round-2 review, I6). `builtin_present` is a
-// fresh CoreGraphics online check (true for an enabled-but-display-asleep built-in, false for
-// the auto-off built-in that has left the online list). Both are resolved by fresh reads in
-// the caller so a stale in-process snapshot cannot veto a restore (incident of 2026-07-14).
+// A failed identity lookup cannot prove a disconnect. Allow one same-pass recheck if
+// a usable external is still possible. A verified screenless desktop or a loss event
+// goes directly to recovery. A virtual screen cannot defer that recovery indefinitely.
 fn internal_guard_action_for_state(
     clamshell: ClamshellState,
-    external_present: bool,
-    builtin_present: impl FnOnce() -> bool,
+    target: TargetPresence,
+    read_presence: impl FnOnce() -> (Option<bool>, bool),
+    loss: bool,
+    attempt: u8,
 ) -> GuardAction {
-    if clamshell == ClamshellState::Closed {
+    if clamshell == ClamshellState::Closed || target == TargetPresence::Connected {
         return GuardAction::None;
     }
-    if external_present || builtin_present() {
-        return GuardAction::None;
+    let (external, builtin) = read_presence();
+    if builtin {
+        GuardAction::None
+    } else if target == TargetPresence::Unknown && external != Some(false) && !loss && attempt == 1
+    {
+        GuardAction::Recheck
+    } else {
+        GuardAction::RestoreInternal
     }
-    GuardAction::RestoreInternal
 }
 
 fn read_clamshell_state(verbose: bool) -> ClamshellState {
@@ -2226,48 +2724,34 @@ fn read_wake_reason_contains_lid(verbose: bool) -> bool {
 
 fn start_power_event_source() -> AppResult<(Receiver<PowerEvent>, PowerEventRegistration)> {
     let (tx, rx) = mpsc::channel();
-    let sender = Box::into_raw(Box::new(tx));
-    let mut notification_port: IoNotificationPortRef = std::ptr::null_mut();
-    let mut notifier: IoObject = 0;
-    let root_port = unsafe {
+    let queue =
+        unsafe { dispatch_queue_create(c"com.stargt.displayed.power".as_ptr(), std::ptr::null()) };
+    if queue.is_null() {
+        return Err("could not create power notification queue".into());
+    }
+    let mut registration = PowerEventRegistration {
+        sender: Box::into_raw(Box::new(tx)),
+        notification_port: std::ptr::null_mut(),
+        notifier: 0,
+        root_port: 0,
+        queue,
+    };
+    registration.root_port = unsafe {
         IORegisterForSystemPower(
-            sender.cast(),
-            &mut notification_port,
+            registration.sender.cast(),
+            &mut registration.notification_port,
             power_event_callback,
-            &mut notifier,
+            &mut registration.notifier,
         )
     };
-
-    if root_port == 0 || notification_port.is_null() {
-        unsafe {
-            drop(Box::from_raw(sender));
-        }
+    if registration.root_port == 0 || registration.notification_port.is_null() {
         return Err("IORegisterForSystemPower failed".into());
     }
-
-    POWER_ROOT_PORT.store(root_port, Ordering::SeqCst);
-    let source = unsafe { IONotificationPortGetRunLoopSource(notification_port) };
-    let source_addr = source as usize;
-    thread::spawn(move || unsafe {
-        let run_loop = CFRunLoopGetCurrent();
-        CFRunLoopAddSource(
-            run_loop,
-            source_addr as CFRunLoopSourceRef,
-            kCFRunLoopDefaultMode,
-        );
-        CFRunLoopRun();
-    });
-
-    Ok((
-        rx,
-        PowerEventRegistration {
-            sender,
-            notification_port,
-            notifier,
-            root_port,
-            registered: true,
-        },
-    ))
+    POWER_ROOT_PORT.store(registration.root_port, Ordering::SeqCst);
+    unsafe {
+        IONotificationPortSetDispatchQueue(registration.notification_port, queue);
+    }
+    Ok((rx, registration))
 }
 
 unsafe extern "C" fn power_event_callback(
@@ -2284,6 +2768,14 @@ unsafe extern "C" fn power_event_callback(
         return;
     }
 
+    if matches!(
+        message_type,
+        K_IO_MESSAGE_SYSTEM_WILL_SLEEP
+            | K_IO_MESSAGE_SYSTEM_WILL_POWER_ON
+            | K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON
+    ) {
+        DISPLAY_GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
     if message_type == K_IO_MESSAGE_SYSTEM_WILL_SLEEP {
         let clamshell = read_clamshell_state_with_timeout(SLEEP_CLAMSHELL_PROBE_TIMEOUT, false);
         match mark_pending_wake_restore(clamshell) {
@@ -2510,6 +3002,12 @@ fn home_dir() -> AppResult<PathBuf> {
 // failure: the interactive TUI runs in raw mode and the launchd guard runs with
 // --quiet, so neither can use stdout/stderr. A file is the only durable trace of what
 // the watcher/guard saw and did across a sleep/wake when nobody is watching the screen.
+#[cfg(test)]
+fn log_event(message: &str) {
+    eprintln!("{message}");
+}
+
+#[cfg(not(test))]
 fn log_event(message: &str) {
     let Ok(dir) = logs_dir() else {
         return;
@@ -2740,32 +3238,10 @@ fn apply_interactive_display_recovery(
     }
 }
 
-fn apply_interactive_display_recovery_for_change(
-    targets: &[MonitorTarget],
-    change: DisplayChange,
-    mode: ActionMode,
-    force: bool,
-    verbose: bool,
-) -> AppResult<AutoWatchAction> {
-    match display_loss_restore_action_for_change(
-        change,
-        remembered_internal_display_id()?,
-        display_is_builtin(change.display),
-    ) {
-        AutoWatchAction::RestoredInternal => {
-            return restore_internal_safety(mode, verbose);
-        }
-        AutoWatchAction::None if change.is_display_loss() => return Ok(AutoWatchAction::None),
-        AutoWatchAction::None => {}
-        AutoWatchAction::DisabledInternal => {}
-    }
-
-    apply_interactive_display_recovery(targets, mode, force, verbose)
-}
-
 fn apply_no_enabled_display_safety(mode: ActionMode, verbose: bool) -> AppResult<AutoWatchAction> {
-    let Some(parsed) = load_displayplacer_for_auto_watch(mode, verbose)? else {
-        return Ok(AutoWatchAction::RestoredInternal);
+    let parsed = match load_displayplacer_for_auto_watch(mode, verbose)? {
+        Ok(parsed) => parsed,
+        Err(action) => return Ok(action),
     };
     remember_internal(&parsed);
 
@@ -2786,98 +3262,72 @@ fn apply_watch_targets(
         return Ok(AutoWatchAction::None);
     }
 
-    let Some(parsed) = load_displayplacer_for_auto_watch(mode, verbose)? else {
-        return Ok(AutoWatchAction::RestoredInternal);
+    let parsed = match load_displayplacer_for_auto_watch(mode, verbose)? {
+        Ok(parsed) => parsed,
+        Err(action) => return Ok(action),
     };
     remember_internal(&parsed);
 
-    let target_present = parsed.displays.iter().any(|display| {
-        display.is_enabled() && targets.iter().any(|target| target.matches_display(display))
-    });
-    let target_connected = any_target_connected(&parsed, targets);
-    let wake_hold = wake_auto_disable_hold()?;
-    let suppress_auto_disable =
-        wake_hold && target_connected && !active_saved_target_present(&parsed, targets);
-
-    if wake_hold && !suppress_auto_disable && mode == ActionMode::Execute {
-        clear_wake_auto_disable_hold()?;
-        log_event("wake-recovery: released auto-disable hold; saved target active or absent");
-    }
-    if suppress_auto_disable && verbose {
-        println!("auto watch: post-wake auto-disable held until saved target is active or absent");
-    }
-
-    apply_auto_watch_action(
-        &parsed,
-        target_present,
-        suppress_auto_disable,
-        None,
-        mode,
-        force,
-        verbose,
-    )
+    apply_watch_targets_from_snapshot(&parsed, targets, mode, force, verbose)
 }
 
-fn apply_raw_watch_target(
-    target: &str,
+fn apply_watch_targets_from_snapshot(
+    parsed: &ParsedDisplayplacer,
+    targets: &[MonitorTarget],
     mode: ActionMode,
     force: bool,
     verbose: bool,
 ) -> AppResult<AutoWatchAction> {
-    let Some(parsed) = load_displayplacer_for_auto_watch(mode, verbose)? else {
-        return Ok(AutoWatchAction::RestoredInternal);
-    };
-    remember_internal(&parsed);
-
-    let target_present = parsed
+    if targets.is_empty() {
+        return Ok(AutoWatchAction::None);
+    }
+    let candidates: Vec<_> = parsed
         .displays
         .iter()
-        .any(|display| display.matches(target) && display.is_enabled());
-    apply_auto_watch_action(
-        &parsed,
-        target_present,
-        false,
-        Some(target),
-        mode,
-        force,
-        verbose,
-    )
+        .filter(|d| {
+            !d.remembered_absent && d.is_enabled() && targets.iter().any(|t| t.matches_display(d))
+        })
+        .collect();
+    apply_auto_watch_action(parsed, &candidates, true, mode, force, verbose)
 }
 
 fn apply_auto_watch_action(
     parsed: &ParsedDisplayplacer,
-    target_present: bool,
-    suppress_auto_disable: bool,
-    raw_condition: Option<&str>,
+    candidates: &[&Display],
+    saved: bool,
     mode: ActionMode,
     force: bool,
     verbose: bool,
 ) -> AppResult<AutoWatchAction> {
-    match auto_watch_action_for_state(parsed, target_present, suppress_auto_disable) {
-        AutoWatchAction::DisabledInternal => {
-            disable_internal_once_with_verbosity(raw_condition, mode, force, false, verbose)?;
-            Ok(AutoWatchAction::DisabledInternal)
-        }
-        AutoWatchAction::RestoredInternal => restore_internal_safety(mode, verbose),
-        AutoWatchAction::None => Ok(AutoWatchAction::None),
+    let action = auto_watch_action_for_state(parsed, !candidates.is_empty(), false);
+    if action == AutoWatchAction::DisabledInternal {
+        return automatic_off::disable(candidates, saved, mode, force, verbose);
     }
+    if saved && mode == ActionMode::Execute && wake_auto_disable_hold()? {
+        automatic_off::release_settled_wake_hold()?;
+    }
+    if action == AutoWatchAction::RestoredInternal {
+        return restore_internal_safety(mode, verbose);
+    }
+    Ok(AutoWatchAction::None)
 }
 
 fn load_displayplacer_for_auto_watch(
     mode: ActionMode,
     verbose: bool,
-) -> AppResult<Option<ParsedDisplayplacer>> {
-    match load_displayplacer() {
-        Ok(parsed) => Ok(Some(parsed)),
-        Err(error) => {
-            if verbose {
-                eprintln!(
-                    "warning: display state unavailable; requesting internal restore: {error}"
-                );
-            }
-            restore_internal_safety(mode, verbose)?;
-            Ok(None)
-        }
+) -> AppResult<Result<ParsedDisplayplacer, AutoWatchAction>> {
+    if let Some(action) = resume_pending_internal_recovery("watch", mode, verbose)? {
+        return Ok(Err(action));
+    }
+    match load_displayplacer_with_timeout(BUILTIN_PROBE_TIMEOUT) {
+        Ok(parsed) => Ok(Ok(parsed)),
+        Err(error) => Ok(Err(reconcile_safety(
+            "watch-list",
+            &[],
+            mode,
+            verbose,
+            Some(error),
+        )?)),
     }
 }
 
@@ -2886,13 +3336,17 @@ fn display_is_builtin(display: CGDirectDisplayID) -> bool {
 }
 
 fn online_display_ids() -> Vec<CGDirectDisplayID> {
+    query_online_display_ids().unwrap_or_default()
+}
+
+fn query_online_display_ids() -> AppResult<Vec<CGDirectDisplayID>> {
     let mut ids = [0 as CGDirectDisplayID; 32];
     let mut count: u32 = 0;
     let status = unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
     if status != 0 {
-        return Vec::new();
+        return Err(format!("CGGetOnlineDisplayList failed: {status}").into());
     }
-    ids[..count as usize].to_vec()
+    Ok(ids[..count as usize].to_vec())
 }
 
 fn online_display_activity() -> Vec<(CGDirectDisplayID, bool)> {
@@ -2928,32 +3382,24 @@ fn display_active_in_process(display_id: CGDirectDisplayID) -> bool {
     unsafe { CGDisplayIsActive(display_id) != 0 }
 }
 
-fn display_active(display_id: CGDirectDisplayID) -> bool {
-    let probe = env::current_exe()
-        .ok()
-        .and_then(|exe| exe.to_str().map(String::from));
-    let Some(probe) = probe else {
-        return false;
-    };
-    let display_id = display_id.to_string();
-    match run_command_with_timeout(
-        &probe,
-        &["__probe-display-active", &display_id],
+fn probe_display_active(display_id: CGDirectDisplayID) -> AppResult<bool> {
+    let executable = env::current_exe()?;
+    let probe = executable.to_str().ok_or("invalid display probe path")?;
+    let id = display_id.to_string();
+    let output = run_command_with_timeout(
+        probe,
+        &["__probe-display-active", &id],
         BUILTIN_PROBE_TIMEOUT,
-    ) {
-        Ok(output) => output.status.success(),
-        Err(_) => false,
+    )?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!("active display probe for {id} failed: {}", output.status).into()),
     }
 }
 
-fn active_saved_target_present(parsed: &ParsedDisplayplacer, targets: &[MonitorTarget]) -> bool {
-    parsed.displays.iter().any(|display| {
-        targets.iter().any(|target| target.matches_display(display))
-            && display
-                .contextual_display_id()
-                .map(display_active)
-                .unwrap_or(false)
-    })
+fn display_active(display_id: CGDirectDisplayID) -> bool {
+    probe_display_active(display_id).unwrap_or(false)
 }
 
 // The per-process CoreGraphics display snapshot resynchronizes only when a
@@ -2987,17 +3433,149 @@ fn builtin_display_active() -> bool {
 // Classify the fresh online display list into (external_present, builtin_present). "Online"
 // is WindowServer's current desktop membership, so a display-asleep panel still counts (idle
 // DPMS does not drop it) while an unplugged or disabled panel does not.
-fn classify_online_presence() -> (bool, bool) {
+#[repr(C)]
+struct DisplayUuidBytes {
+    bytes: [u8; 16],
+}
+
+#[link(name = "ColorSync", kind = "framework")]
+unsafe extern "C" {
+    fn CGDisplayCreateUUIDFromDisplayID(id: CGDirectDisplayID) -> *const std::ffi::c_void;
+}
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFUUIDGetUUIDBytes(uuid: *const std::ffi::c_void) -> DisplayUuidBytes;
+}
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGDisplaySerialNumber(id: CGDirectDisplayID) -> u32;
+}
+
+fn current_external_identity(id: CGDirectDisplayID) -> Display {
+    let uuid = unsafe { CGDisplayCreateUUIDFromDisplayID(id) };
+    let persistent_id = if uuid.is_null() {
+        None
+    } else {
+        let bytes = unsafe { CFUUIDGetUUIDBytes(uuid) }.bytes;
+        unsafe { CFRelease(uuid) };
+        let hex = u128::from_be_bytes(bytes);
+        let s = format!("{hex:032x}");
+        Some(format!(
+            "{}-{}-{}-{}-{}",
+            &s[..8],
+            &s[8..12],
+            &s[12..16],
+            &s[16..20],
+            &s[20..]
+        ))
+    };
+    let serial = unsafe { CGDisplaySerialNumber(id) };
+    Display {
+        persistent_id,
+        serial_id: (serial != 0 && serial != u32::MAX).then(|| format!("s{serial}")),
+        contextual_id: Some(id.to_string()),
+        ..Display::default()
+    }
+}
+
+fn current_guard_presence(
+    targets: Option<&[MonitorTarget]>,
+    lost: &[CGDirectDisplayID],
+) -> AppResult<(bool, bool, TargetPresence)> {
+    let mut builtin = false;
+    let mut external = false;
+    let mut matched = false;
+    let mut unknown = targets.is_none();
+    for id in query_online_display_ids()? {
+        if display_is_builtin(id) {
+            builtin = true;
+            continue;
+        }
+        external = true;
+        if lost.contains(&id) || (!lost.is_empty() && !display_active_in_process(id)) {
+            continue;
+        }
+        let display = current_external_identity(id);
+        if !display.has_stable_identity() {
+            unknown = true;
+        }
+        if let Some(targets) = targets {
+            matched |= targets.iter().any(|target| {
+                // Display IDs can be reused by a virtual device. Prefer a pair of
+                // comparable persistent IDs; a shared serial must not override a mismatch.
+                match (
+                    normalized_persistent_identity(target.persistent_id.as_deref()),
+                    normalized_persistent_identity(display.persistent_id.as_deref()),
+                ) {
+                    (Some(saved), Some(observed)) => saved == observed,
+                    _ => target.matches_display(&display),
+                }
+            });
+        }
+    }
+    let saved = if matched {
+        TargetPresence::Connected
+    } else if unknown && external {
+        TargetPresence::Unknown
+    } else {
+        TargetPresence::Absent
+    };
+    Ok((external, builtin, saved))
+}
+
+fn fresh_guard_presence(
+    targets: &[MonitorTarget],
+    lost: &[CGDirectDisplayID],
+) -> AppResult<(bool, bool, TargetPresence)> {
+    let executable = env::current_exe()?;
+    let lost = lost
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let identity_args: Vec<_> = targets.iter().map(target_to_line).collect();
+    let mut args = vec!["__probe-guard-presence", &lost];
+    args.extend(identity_args.iter().map(String::as_str));
+    let result = run_command_with_timeout(
+        executable.to_str().ok_or("invalid executable path")?,
+        &args,
+        BUILTIN_PROBE_TIMEOUT,
+    )?;
+    if !result.status.success() {
+        return Err(format!(
+            "guard display probe exited {}: {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr).trim()
+        )
+        .into());
+    }
+    let text = std::str::from_utf8(&result.stdout)?.trim();
+    let fields: Vec<_> = text.split_whitespace().collect();
+    match fields.as_slice() {
+        [external @ ("1" | "0"), builtin @ ("1" | "0"), target] => {
+            let target = match *target {
+                "Connected" => TargetPresence::Connected,
+                "Absent" => TargetPresence::Absent,
+                "Unknown" => TargetPresence::Unknown,
+                _ => return Err(format!("invalid guard probe result: {text:?}").into()),
+            };
+            Ok((*external == "1", *builtin == "1", target))
+        }
+        _ => Err(format!("invalid guard probe result: {text:?}").into()),
+    }
+}
+
+fn classify_online_presence() -> AppResult<(bool, bool)> {
     let mut external = false;
     let mut builtin = false;
-    for id in online_display_ids() {
+    for id in query_online_display_ids()? {
         if display_is_builtin(id) {
             builtin = true;
         } else {
             external = true;
         }
     }
-    (external, builtin)
+    Ok((external, builtin))
 }
 
 // (external_present, builtin_present) from a freshly spawned probe of the CoreGraphics online
@@ -3007,26 +3585,29 @@ fn classify_online_presence() -> (bool, bool) {
 // restore_internal_safety are both called from the long-lived watcher, so they must not
 // trust their own snapshot.
 //
-// The child reports presence on stdout and exits 0. We treat ANYTHING other than a clean,
-// parsed success as "both panels absent" — spawn failure, timeout, non-zero exit, or garbage
-// output all fail toward restore, so an unreadable or confused system recovers the built-in
-// rather than trusting a possibly-stale in-process view (I1/I5). The cost is at most one
-// idempotent restore-then-disable flash if a panel is in fact present when the probe fails
-// (rare, self-correcting); a false "present" would strand the user on a black screen or spin
-// failing restores during idle. STABILITY > CORRECTNESS.
-fn display_presence() -> (bool, bool) {
-    let probe = env::current_exe()
-        .ok()
-        .and_then(|exe| exe.to_str().map(String::from));
-    let Some(probe) = probe else {
-        return (false, false);
-    };
-    match run_command_with_timeout(&probe, &["__probe-display-presence"], BUILTIN_PROBE_TIMEOUT) {
-        Ok(output) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            (text.contains("external=1"), text.contains("builtin=1"))
-        }
-        _ => (false, false),
+// Preserve a failed or malformed probe as unknown so recovery can distinguish it from a
+// verified absence of every online screen.
+fn display_presence() -> AppResult<(bool, bool)> {
+    let probe = env::current_exe()?;
+    let output = run_command_with_timeout(
+        probe.to_str().ok_or("invalid probe executable path")?,
+        &["__probe-display-presence"],
+        BUILTIN_PROBE_TIMEOUT,
+    )?;
+    if !output.status.success() {
+        return Err(format!(
+            "display presence probe exited {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    match std::str::from_utf8(&output.stdout)?.trim() {
+        "external=1 builtin=1" => Ok((true, true)),
+        "external=1 builtin=0" => Ok((true, false)),
+        "external=0 builtin=1" => Ok((false, true)),
+        "external=0 builtin=0" => Ok((false, false)),
+        text => Err(format!("invalid display presence result: {text:?}").into()),
     }
 }
 
@@ -3096,8 +3677,168 @@ fn no_enabled_display_safety_action_for_state(parsed: &ParsedDisplayplacer) -> A
     }
 }
 
+// A remove callback may precede displayplacer's new layout. Keep its row
+// excluded across iterations until it disappears or the display is added again.
+#[derive(Default)]
+struct WatchLosses {
+    raw_ids: BTreeMap<CGDirectDisplayID, MonitorTarget>,
+    pinned_contextual: Option<MonitorTarget>,
+    serial_selector: bool,
+    lease: raw_watch::Lease,
+    removed: BTreeMap<CGDirectDisplayID, CGDisplayChangeSummaryFlags>,
+}
+
+impl WatchLosses {
+    fn update(
+        &mut self,
+        changes: &BTreeMap<CGDirectDisplayID, DisplayChange>,
+        raw: Option<&str>,
+    ) -> Vec<CGDirectDisplayID> {
+        for (&id, change) in changes {
+            if self
+                .removed
+                .get(&id)
+                .is_some_and(|flags| confirms_reconnect(*change, *flags))
+            {
+                self.removed.remove(&id);
+            }
+        }
+        let losses = if raw.is_some() {
+            changes
+                .values()
+                .filter(|c| {
+                    c.flags & K_CG_DISPLAY_REMOVE_FLAG != 0 && self.raw_ids.contains_key(&c.display)
+                })
+                .map(|c| c.display)
+                .collect()
+        } else {
+            external_losses(changes)
+        };
+        for &id in &losses {
+            self.removed
+                .entry(id)
+                .and_modify(|f| *f |= changes[&id].flags)
+                .or_insert(changes[&id].flags);
+        }
+        losses
+    }
+
+    fn filter_layout(&mut self, layout: &mut ParsedDisplayplacer, raw: Option<&str>) {
+        self.removed
+            .retain(|id, flags| layout.still_reports_lost_display(*id, *flags));
+        layout.displays.retain(|d| {
+            d.contextual_display_id()
+                .is_none_or(|id| !self.removed.contains_key(&id))
+        });
+        self.raw_ids.clear();
+        if let Some(raw) = raw {
+            let live = layout
+                .displays
+                .iter()
+                .filter(|d| !d.remembered_absent && !d.is_internal());
+            let selected_id = (!self.serial_selector)
+                .then(|| raw.trim().parse::<CGDirectDisplayID>().ok())
+                .flatten();
+            if self.pinned_contextual.is_none()
+                && let Some(id) = selected_id
+            {
+                self.pinned_contextual = live
+                    .clone()
+                    .find(|d| d.contextual_display_id() == Some(id))
+                    .and_then(raw_watch::identity);
+            }
+            self.raw_ids = live
+                .filter(|d| {
+                    if let Some(pinned) = self.pinned_contextual.as_ref() {
+                        pinned.matches_display(d)
+                    } else if self.serial_selector {
+                        normalized_serial_identity(d.serial_id.as_deref())
+                            .zip(normalized_serial_identity(Some(raw)))
+                            .is_some_and(|(observed, wanted)| observed == wanted)
+                    } else {
+                        selected_id.is_none() && d.matches(raw)
+                    }
+                })
+                .filter_map(|d| Some((d.contextual_display_id()?, raw_watch::identity(d)?)))
+                .collect();
+        }
+    }
+
+    fn reconcile(
+        &mut self,
+        raw: Option<&str>,
+        targets: &[MonitorTarget],
+        changes: &BTreeMap<CGDirectDisplayID, DisplayChange>,
+        mode: ActionMode,
+        force: bool,
+    ) -> AppResult<AutoWatchAction> {
+        let losses = self.update(changes, raw);
+        if !losses.is_empty() {
+            if raw.is_some() && mode == ActionMode::Execute {
+                self.raw_ids.retain(|id, _| !losses.contains(id));
+                // An error publishing the surviving rows cannot block the actual recovery.
+                if let Err(err) = self.lease.update(self.raw_ids.values()) {
+                    log_event(&format!(
+                        "watch: could not update raw targets after removal: {err}"
+                    ));
+                }
+            }
+            return restore_after_display_losses(&losses, mode, true);
+        }
+        let mut layout = match load_displayplacer_for_auto_watch(mode, true)? {
+            Ok(parsed) => parsed,
+            Err(action) => return Ok(action),
+        };
+        if mode == ActionMode::Execute {
+            remember_internal(&layout);
+        }
+        self.filter_layout(&mut layout, raw);
+        if raw.is_some() && mode == ActionMode::Execute {
+            self.lease.update(self.raw_ids.values())?;
+        }
+        let matches = |d: &Display| {
+            !d.is_internal()
+                && !d.remembered_absent
+                && raw.map_or_else(
+                    || targets.iter().any(|t| t.matches_display(d)),
+                    |_| {
+                        d.contextual_display_id().is_some_and(|id| {
+                            self.raw_ids.get(&id).is_some_and(|t| t.matches_display(d))
+                        })
+                    },
+                )
+        };
+        if !self.removed.is_empty()
+            && !layout.displays.iter().any(|d| matches(d) && d.is_enabled())
+            && !layout
+                .displays
+                .iter()
+                .any(|d| d.is_internal() && d.is_enabled())
+        {
+            let lost: Vec<_> = self.removed.keys().copied().collect();
+            return restore_after_display_losses(&lost, mode, true);
+        }
+        if raw.is_some() {
+            let candidates: Vec<_> = layout
+                .displays
+                .iter()
+                .filter(|d| matches(d) && d.is_enabled())
+                .collect();
+            if candidates.is_empty() && layout.displays.iter().any(matches) {
+                // A still-connected explicit target can be asleep, even when it
+                // is intentionally absent from the user's saved-target list.
+                return Ok(AutoWatchAction::None);
+            }
+            apply_auto_watch_action(&layout, &candidates, false, mode, force, true)
+        } else {
+            apply_watch_targets_from_snapshot(&layout, targets, mode, force, true)
+        }
+    }
+}
+
 fn watch(args: Vec<String>) -> AppResult<()> {
     let mut target: Option<String> = None;
+    let mut history = WatchLosses::default();
     let mut interval = Duration::from_secs(DEFAULT_WATCH_INTERVAL_SECS);
     let mut mode = ActionMode::Execute;
     let mut force = false;
@@ -3106,6 +3847,7 @@ fn watch(args: Vec<String>) -> AppResult<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--target-id" | "--target-serial" => {
+                history.serial_selector = args[i] == "--target-serial";
                 i += 1;
                 target = Some(
                     args.get(i)
@@ -3154,16 +3896,6 @@ fn watch(args: Vec<String>) -> AppResult<()> {
             "watching target `{target}`; display events plus {}s reconcile; press Ctrl-C to stop",
             interval.as_secs()
         );
-        match apply_raw_watch_target(target, mode, force, true) {
-            Ok(AutoWatchAction::DisabledInternal) => {
-                println!("watch matched target; internal disabled")
-            }
-            Ok(AutoWatchAction::RestoredInternal) => {
-                println!("watch target absent; internal restore requested")
-            }
-            Ok(AutoWatchAction::None) => {}
-            Err(error) => eprintln!("watch iteration failed: {error}"),
-        }
     } else {
         println!(
             "watching {} saved target(s); display events plus {}s reconcile; press Ctrl-C to stop",
@@ -3173,52 +3905,56 @@ fn watch(args: Vec<String>) -> AppResult<()> {
         for target in &saved_targets {
             println!("  - {}", target.summary());
         }
-        match apply_watch_targets(&saved_targets, mode, force, true) {
-            Ok(AutoWatchAction::DisabledInternal) => {
-                println!("watch matched saved target; internal disabled")
-            }
-            Ok(AutoWatchAction::RestoredInternal) => {
-                println!("watch saved target absent; internal restore requested")
-            }
-            Ok(AutoWatchAction::None) => {}
-            Err(error) => eprintln!("watch iteration failed: {error}"),
-        }
     }
+    let report = |result: AppResult<AutoWatchAction>| match result {
+        Ok(AutoWatchAction::DisabledInternal) => {
+            println!("watch matched target; internal disabled")
+        }
+        Ok(AutoWatchAction::RestoredInternal) => {
+            println!("watch target absent; internal restore requested")
+        }
+        Ok(AutoWatchAction::None) => {}
+        Err(error) => eprintln!("watch iteration failed: {error}"),
+    };
+    report(history.reconcile(
+        target.as_deref(),
+        &saved_targets,
+        &BTreeMap::new(),
+        mode,
+        force,
+    ));
 
+    // A list captured during the first callback can still show the preceding
+    // layout. Retry once after the burst without waiting for the watch interval.
+    let mut settle_at: Option<Instant> = None;
     loop {
-        let event = events.recv()?;
-        match event {
-            WatchEvent::DisplayChanged(_) | WatchEvent::Reconcile => {
-                if let Some(target) = target.as_deref() {
-                    match apply_raw_watch_target(target, mode, force, true) {
-                        Ok(AutoWatchAction::DisabledInternal) => {
-                            println!("watch matched target; internal disabled")
-                        }
-                        Ok(AutoWatchAction::RestoredInternal) => {
-                            println!("watch target absent; internal restore requested")
-                        }
-                        Ok(AutoWatchAction::None) => {}
-                        Err(error) => eprintln!("watch iteration failed: {error}"),
-                    }
-                } else {
-                    // Reload targets every reconcile so a mid-run `targets` edit is picked up
-                    // without a restart. The launchd guard reads targets fresh each run; if the
-                    // watcher kept a stale snapshot the two could disagree about whether the
-                    // built-in should be off and push it on/off against each other.
-                    let saved_targets = load_targets().unwrap_or_default();
-                    match apply_watch_targets(&saved_targets, mode, force, true) {
-                        Ok(AutoWatchAction::DisabledInternal) => {
-                            println!("watch matched saved target; internal disabled")
-                        }
-                        Ok(AutoWatchAction::RestoredInternal) => {
-                            println!("watch saved target absent; internal restore requested")
-                        }
-                        Ok(AutoWatchAction::None) => {}
-                        Err(error) => eprintln!("watch iteration failed: {error}"),
+        let first = match settle_at.take() {
+            Some(deadline) => {
+                match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(event) => event,
+                    Err(mpsc::RecvTimeoutError::Timeout) => WatchEvent::Reconcile,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("display event source disconnected".into());
                     }
                 }
             }
+            None => events.recv()?,
+        };
+        let mut changes = BTreeMap::new();
+        for event in std::iter::once(first).chain(events.try_iter()) {
+            if let WatchEvent::DisplayChanged(change) = event {
+                record_display_change(&mut changes, change);
+            }
         }
+        if !changes.is_empty() {
+            settle_at = Some(Instant::now() + Duration::from_secs(1));
+        }
+        let saved_targets = if target.is_none() {
+            load_targets().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        report(history.reconcile(target.as_deref(), &saved_targets, &changes, mode, force));
     }
 }
 
@@ -3276,6 +4012,8 @@ unsafe extern "C" fn display_reconfiguration_callback(
         return;
     }
 
+    DISPLAY_GENERATION.fetch_add(1, Ordering::AcqRel);
+    automatic_off::observe_change(display, flags);
     let sender = unsafe { &*(user_info as *const mpsc::Sender<WatchEvent>) };
     let _ = sender.send(WatchEvent::DisplayChanged(DisplayChange { display, flags }));
 }
@@ -3299,6 +4037,17 @@ fn disable_internal_once_with_verbosity(
     let parsed = load_displayplacer()?;
     remember_internal(&parsed);
 
+    disable_internal_from_snapshot(&parsed, condition, mode, force, print_skips, verbose)
+}
+
+fn disable_internal_from_snapshot(
+    parsed: &ParsedDisplayplacer,
+    condition: Option<&str>,
+    mode: ActionMode,
+    force: bool,
+    print_skips: bool,
+    verbose: bool,
+) -> AppResult<()> {
     if parsed.displays.is_empty() {
         if print_skips {
             println!("skip: displayplacer reported no online displays");
@@ -3371,7 +4120,7 @@ fn set_displayplacer_enabled(
     if verbose {
         println!("running: displayplacer \"{argument}\"");
     }
-    let output = Command::new("displayplacer").arg(&argument).output()?;
+    let output = run_command_with_timeout("displayplacer", &[&argument], Duration::from_secs(8))?;
     let combined_output = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -3419,24 +4168,26 @@ fn detect_displays(mode: ActionMode, verbose: bool) -> AppResult<()> {
 unsafe fn call_sls_detect_displays() -> AppResult<()> {
     type SLSDetectDisplaysFn = unsafe extern "C" fn();
 
-    let framework = CString::new("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight")?;
-    let handle = unsafe { dlopen(framework.as_ptr(), RTLD_LAZY) };
+    let path = c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight";
+    let handle = unsafe { dlopen(path.as_ptr(), RTLD_LAZY) };
     if handle.is_null() {
         return Err("dlopen SkyLight failed".into());
     }
-
-    let symbol = CString::new("SLSDetectDisplays")?;
-    let raw = unsafe { dlsym(handle, symbol.as_ptr()) };
-    if raw.is_null() {
-        return Err("dlsym SLSDetectDisplays failed".into());
+    let raw = unsafe { dlsym(handle, c"SLSDetectDisplays".as_ptr()) };
+    if !raw.is_null() {
+        let function: SLSDetectDisplaysFn = unsafe { std::mem::transmute(raw) };
+        unsafe {
+            function();
+        }
     }
-
-    let function: SLSDetectDisplaysFn = unsafe { std::mem::transmute(raw) };
     unsafe {
-        function();
+        dlclose(handle);
     }
-
-    Ok(())
+    if raw.is_null() {
+        Err("dlsym SLSDetectDisplays failed".into())
+    } else {
+        Ok(())
+    }
 }
 
 fn set_native_display_enabled(
@@ -3914,10 +4665,145 @@ fn clear_pending_wake_restore() -> AppResult<()> {
     remove_support_file(PENDING_WAKE_RESTORE_FILE_NAME)
 }
 
+fn pending_internal_recovery() -> AppResult<bool> {
+    Ok(support_file_path(PENDING_INTERNAL_RECOVERY)?.try_exists()?)
+}
+
+fn with_internal_recovery_intent(
+    path: &std::path::Path,
+    verified_restore: impl FnOnce() -> AppResult<()>,
+) -> AppResult<()> {
+    let arm = || -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
+        Ok(())
+    };
+    if let Err(error) = arm() {
+        // A state directory failure must not prevent trying the native recovery itself.
+        log_event(&format!(
+            "safety: could not arm persistent internal recovery: {error}"
+        ));
+    }
+    match verified_restore() {
+        Ok(()) => remove_file_if_exists(path.into()),
+        Err(error) => {
+            // An overlapping emergency can finish while this attempt is running.
+            // Keep this failed attempt armed for the standalone guard.
+            if let Err(state_error) = arm() {
+                log_event(&format!(
+                    "safety: could not retain pending internal recovery: {state_error}"
+                ));
+            }
+            log_event(&format!(
+                "safety: internal activation unverified; recovery remains pending: {error}"
+            ));
+            Err(error)
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PendingRecoveryAction {
+    Defer,
+    Acknowledge,
+    Restore,
+}
+
+fn pending_recovery_action(
+    lid: ClamshellState,
+    builtin_active: impl FnOnce() -> bool,
+    verified_active_external: impl FnOnce() -> bool,
+) -> PendingRecoveryAction {
+    if lid == ClamshellState::Closed {
+        PendingRecoveryAction::Defer
+    } else if builtin_active() || (lid == ClamshellState::Open && verified_active_external()) {
+        PendingRecoveryAction::Acknowledge
+    } else {
+        PendingRecoveryAction::Restore
+    }
+}
+
+fn resume_pending_internal_recovery(
+    reason: &str,
+    mode: ActionMode,
+    verbose: bool,
+) -> AppResult<Option<AutoWatchAction>> {
+    let is_pending = || {
+        pending_internal_recovery().unwrap_or_else(|error| {
+        log_event(&format!("safety: reason={reason} recovery marker unreadable: {error}; checking usable screens"));
+        true
+    })
+    };
+    if !is_pending() {
+        return Ok(None);
+    }
+    let _lock = recovery_mutation_lock(mode, reason);
+    if !is_pending() {
+        return Ok(None);
+    }
+    let lid = read_clamshell_state(verbose);
+    match pending_recovery_action(lid, builtin_display_active, || {
+        safety_targets(reason, mode)
+            .as_deref()
+            .is_some_and(periodic_guard::verified_active_saved_target)
+    }) {
+        PendingRecoveryAction::Defer => return Ok(Some(AutoWatchAction::None)),
+        PendingRecoveryAction::Acknowledge => {
+            if mode == ActionMode::Execute {
+                remove_support_file(PENDING_INTERNAL_RECOVERY)?;
+                log_event(&format!(
+                    "safety: reason={reason} verified an active screen; cleared pending internal recovery"
+                ));
+            }
+            return Ok(Some(AutoWatchAction::None));
+        }
+        PendingRecoveryAction::Restore => {}
+    }
+    if read_clamshell_state(verbose) == ClamshellState::Closed {
+        return Ok(Some(AutoWatchAction::None));
+    }
+    log_event(&format!(
+        "safety: reason={reason} retrying pending internal activation"
+    ));
+    restore_internal_only_safety(mode, verbose, INTERNAL_RESTORE_ATTEMPTS)?;
+    Ok(Some(AutoWatchAction::RestoredInternal))
+}
+
 fn mark_wake_auto_disable_hold() -> AppResult<()> {
+    let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros())?;
+    let wake_us = periodic_guard::system_wake_time_us()
+        .filter(|time| *time > 0 && *time <= now)
+        .unwrap_or(now);
+    write_auto_disable_hold(now, wake_us)
+}
+
+fn mark_external_loss_auto_disable_hold() {
+    let result = || -> AppResult<()> {
+        let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros())?;
+        write_auto_disable_hold(now, now)
+    };
+    if let Err(err) = result() {
+        log_event(&format!(
+            "safety: could not arm auto-disable hold after external loss: {err}"
+        ));
+    }
+}
+
+fn write_auto_disable_hold(now: u64, since: u64) -> AppResult<()> {
+    // A delayed wake callback cannot authorize an ADD older than a subsequent unplug.
+    let previous = read_support_file(WAKE_AUTO_DISABLE_HOLD_FILE_NAME)?
+        .and_then(|s| state_value_from_body(&s, "wake_us").and_then(|v| v.parse::<u64>().ok()))
+        .unwrap_or_default();
+    let wake_us = since.max(previous);
     write_support_file(
         WAKE_AUTO_DISABLE_HOLD_FILE_NAME,
-        &format!("created_at={}\n", unix_timestamp()?),
+        &format!("created_at={}\nwake_us={wake_us}\n", now / 1_000_000),
     )
 }
 
@@ -3943,8 +4829,32 @@ fn write_support_file(file_name: &str, body: &str) -> AppResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, body)?;
-    Ok(())
+    if file_name == STATE_FILE_NAME && fs::read(&path).is_ok_and(|old| old == body.as_bytes()) {
+        return Ok(());
+    }
+    // Readers in the independent guard must always see a complete snapshot.
+    // Include a per-process sequence because the power callback can write concurrently.
+    static NEXT_WRITE: AtomicU32 = AtomicU32::new(0);
+    let (tmp, mut file) = loop {
+        let tmp = path.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            NEXT_WRITE.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let result = (|| -> io::Result<()> {
+        file.write_all(body.as_bytes())?;
+        fs::rename(&tmp, &path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(Into::into)
 }
 
 fn remove_support_file(file_name: &str) -> AppResult<()> {
@@ -3970,8 +4880,7 @@ fn support_file_path(file_name: &str) -> AppResult<PathBuf> {
 }
 
 fn load_displayplacer() -> AppResult<ParsedDisplayplacer> {
-    let output = Command::new("displayplacer").arg("list").output()?;
-    parse_displayplacer_output(output)
+    load_displayplacer_with_timeout(Duration::from_secs(2))
 }
 
 fn load_displayplacer_with_timeout(timeout: Duration) -> AppResult<ParsedDisplayplacer> {
@@ -3998,30 +4907,71 @@ fn run_command_with_timeout(
     arguments: &[&str],
     timeout: Duration,
 ) -> AppResult<Output> {
+    // Drain both outputs as the child writes. Waiting for exit first can
+    // deadlock when a mode list or I/O Registry snapshot fills a pipe.
+    let (mut stdout, child_stdout) = UnixStream::pair()?;
+    let (mut stderr, child_stderr) = UnixStream::pair()?;
+    stdout.set_nonblocking(true)?;
+    stderr.set_nonblocking(true)?;
     let mut child = Command::new(program)
         .args(arguments)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::from(OwnedFd::from(child_stdout)))
+        .stderr(Stdio::from(OwnedFd::from(child_stderr)))
         .spawn()?;
     let started = Instant::now();
-
-    loop {
-        if child.try_wait()?.is_some() {
-            return Ok(child.wait_with_output()?);
+    let result = (|| {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        loop {
+            let out_done = drain_command_output(&mut stdout, &mut out)?;
+            let err_done = drain_command_output(&mut stderr, &mut err)?;
+            if out_done
+                && err_done
+                && let Some(status) = child.try_wait()?
+            {
+                return Ok(Output {
+                    status,
+                    stdout: out,
+                    stderr: err,
+                });
+            }
+            if started.elapsed() >= timeout {
+                return Err(format!(
+                    "`{} {}` timed out after {}ms",
+                    program,
+                    arguments.join(" "),
+                    timeout.as_millis()
+                )
+                .into());
+            }
+            thread::sleep(Duration::from_millis(10));
         }
-        if started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait_with_output();
-            return Err(format!(
-                "`{} {}` timed out after {}ms",
-                program,
-                arguments.join(" "),
-                timeout.as_millis()
-            )
-            .into());
-        }
-        thread::sleep(Duration::from_millis(20));
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        child.wait()?;
     }
+    result
+}
+
+fn drain_command_output(stream: &mut UnixStream, bytes: &mut Vec<u8>) -> io::Result<bool> {
+    let mut buffer = [0; 16 * 1024];
+    // Yield to the other descriptor and the deadline even for a noisy child.
+    for _ in 0..16 {
+        match stream.read(&mut buffer) {
+            Ok(0) => return Ok(true),
+            Ok(n) => {
+                if bytes.len() + n > 8 * 1024 * 1024 {
+                    return Err(io::Error::other("command output exceeded 8 MiB"));
+                }
+                bytes.extend_from_slice(&buffer[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
 }
 
 fn parse_displayplacer(raw: &str) -> ParsedDisplayplacer {
@@ -4252,6 +5202,29 @@ fn slug(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires access to the macOS power service"]
+    fn power_subscription_closes_its_root_connection() {
+        unsafe extern "C" {
+            static mach_task_self_: u32;
+            fn mach_port_type(task: u32, name: u32, kind: *mut u32) -> i32;
+        }
+        let (_, registration) = start_power_event_source().expect("subscribe to power events");
+        let root = registration.root_port;
+        let mut kind = 0;
+        assert_eq!(
+            unsafe { mach_port_type(mach_task_self_, root, &mut kind) },
+            0
+        );
+        drop(registration);
+        assert_eq!(POWER_ROOT_PORT.load(Ordering::Relaxed), 0);
+        let status = unsafe { mach_port_type(mach_task_self_, root, &mut kind) };
+        assert!(
+            status != 0 || kind & (1 << 16) == 0,
+            "root connection retained a send right after deregistration"
+        );
+    }
 
     #[test]
     fn parses_displayplacer_blocks() {
@@ -4548,64 +5521,160 @@ displayplacer "id:ABC enabled:true"
     }
 
     #[test]
-    fn guard_stays_idle_when_clamshell_is_closed() {
-        // Closed lid short-circuits regardless of display state, so closed-lid clamshell
-        // use is never disturbed.
+    fn safety_keeps_a_connected_sleeping_target_and_an_enabled_builtin_idle() {
+        for (lid, target) in [
+            (ClamshellState::Closed, TargetPresence::Unknown),
+            (ClamshellState::Open, TargetPresence::Connected),
+        ] {
+            assert_eq!(
+                internal_guard_action_for_state(lid, target, || panic!("unneeded probe"), false, 1),
+                GuardAction::None
+            );
+        }
         assert_eq!(
-            internal_guard_action_for_state(ClamshellState::Closed, false, || panic!(
-                "unneeded probe"
-            )),
+            internal_guard_action_for_state(
+                ClamshellState::Open,
+                TargetPresence::Absent,
+                || (Some(false), true),
+                false,
+                1
+            ),
             GuardAction::None
         );
     }
 
     #[test]
-    fn guard_stays_idle_when_builtin_is_present() {
-        // Built-in enabled (online), no external. Nothing to restore; re-enabling would only
-        // wake it needlessly.
+    fn ambiguous_lookup_rechecks_once_and_never_relies_on_a_generic_external() {
+        for external in [Some(true), None] {
+            let decide = |target, pass| {
+                internal_guard_action_for_state(
+                    ClamshellState::Open,
+                    target,
+                    || (external, false),
+                    false,
+                    pass,
+                )
+            };
+            assert_eq!(decide(TargetPresence::Unknown, 1), GuardAction::Recheck);
+            assert_eq!(
+                decide(TargetPresence::Unknown, 2),
+                GuardAction::RestoreInternal
+            );
+            assert_eq!(decide(TargetPresence::Connected, 2), GuardAction::None);
+            assert_eq!(
+                decide(TargetPresence::Absent, 1),
+                GuardAction::RestoreInternal
+            );
+        }
+    }
+
+    #[test]
+    fn pending_recovery_defers_with_closed_lid_and_requires_an_active_screen_on_open() {
+        let unexpected = || panic!("unneeded probe");
         assert_eq!(
-            internal_guard_action_for_state(ClamshellState::Open, false, || true),
-            GuardAction::None
+            pending_recovery_action(ClamshellState::Closed, unexpected, unexpected),
+            PendingRecoveryAction::Defer
+        );
+        assert_eq!(
+            pending_recovery_action(ClamshellState::Open, || false, || false),
+            PendingRecoveryAction::Restore
+        );
+        assert_eq!(
+            pending_recovery_action(ClamshellState::Unknown, || false, unexpected),
+            PendingRecoveryAction::Restore
+        );
+        assert_eq!(
+            pending_recovery_action(ClamshellState::Open, || true, unexpected),
+            PendingRecoveryAction::Acknowledge
+        );
+        assert_eq!(
+            pending_recovery_action(ClamshellState::Open, || false, || true),
+            PendingRecoveryAction::Acknowledge
         );
     }
 
     #[test]
-    fn guard_defers_to_a_connected_external_even_if_display_asleep() {
-        // Intentional auto-off steady state: a real external is present (online) and the
-        // built-in is off. The guard must not restore, or it fights the watcher's auto-off
-        // into a ~30s on/off flicker. Crucially `external_present` is ONLINE, not ACTIVE:
-        // an external in idle DPMS display-sleep is online but reports CGDisplayIsActive=false,
-        // and an active-based check would wrongly restore here every 30s during idle,
-        // re-fighting the watcher and heating the Mac. Online keeps this a stand-down.
+    fn ordinary_restore_intent_survives_failure_until_a_verified_retry() {
+        let path = std::env::temp_dir().join(format!(
+            "displayed-pending-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let failed = with_internal_recovery_intent(&path, || {
+            assert!(path.exists());
+            Err("API succeeded but built-in remained inactive".into())
+        });
+        assert!(failed.is_err());
+        assert!(path.exists());
+        with_internal_recovery_intent(&path, || {
+            assert!(path.exists());
+            Ok(())
+        })
+        .unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_stale_saved_row_cannot_veto_a_fresh_missing_or_replaced_display() {
         assert_eq!(
-            internal_guard_action_for_state(ClamshellState::Open, true, || panic!(
-                "unneeded probe"
-            )),
-            GuardAction::None
+            corroborated_target(TargetPresence::Connected, TargetPresence::Absent),
+            TargetPresence::Absent
+        );
+        assert_eq!(
+            corroborated_target(TargetPresence::Connected, TargetPresence::Unknown),
+            TargetPresence::Unknown
+        );
+        assert_eq!(
+            corroborated_target(TargetPresence::Connected, TargetPresence::Connected),
+            TargetPresence::Connected
         );
     }
 
     #[test]
-    fn guard_stays_idle_when_both_panels_are_present() {
-        // Monitor-B style "both on": external present and built-in present.
-        assert_eq!(
-            internal_guard_action_for_state(ClamshellState::Open, true, || true),
-            GuardAction::None
-        );
+    fn a_screenless_mac_and_a_real_disconnect_bypass_ambiguous_retry() {
+        for (external, loss) in [(Some(false), false), (Some(true), true), (None, true)] {
+            assert_eq!(
+                internal_guard_action_for_state(
+                    ClamshellState::Unknown,
+                    TargetPresence::Unknown,
+                    || (external, false),
+                    loss,
+                    1
+                ),
+                GuardAction::RestoreInternal
+            );
+        }
     }
 
     #[test]
-    fn guard_restores_when_open_with_no_panel_present() {
-        // The true black-screen case: lid open, no saved target connected, built-in absent (the
-        // auto-off/disabled built-in leaves the online list). This one branch also covers
-        // two older concerns by construction:
-        //   * 2026-07-14 phantom external — a fresh probe reports the unplugged external as
-        //     gone, so `external_present` is false and the restore still fires.
-        //   * fail-open — a read that cannot confirm a panel reports both absent (false), so
-        //     an unreadable/confused system recovers the built-in rather than stranding.
+    fn stale_removed_rows_can_only_be_superseded_by_a_different_active_saved_screen() {
+        let mut first = external_display(true);
+        first.contextual_id = Some("4".into());
+        let mut second = external_display(true);
+        second.contextual_id = Some("7".into());
+        let saved = MonitorTarget::from_display(&first).unwrap();
+        let layout = parsed_with_displays(vec![first, second]);
+        let classify = |lost: &[u32], active_id| {
+            target_presence(
+                Some(&layout),
+                Some(std::slice::from_ref(&saved)),
+                lost,
+                |id| id == active_id,
+            )
+        };
+        assert_eq!(classify(&[4, 7], 7), TargetPresence::Absent);
+        assert_eq!(classify(&[4], 7), TargetPresence::Connected);
+        assert_eq!(classify(&[4], 4), TargetPresence::Absent);
         assert_eq!(
-            internal_guard_action_for_state(ClamshellState::Open, false, || false),
-            GuardAction::RestoreInternal
+            target_presence(None, Some(&[saved]), &[], |_| unreachable!()),
+            TargetPresence::Unknown
+        );
+        assert_eq!(
+            target_presence(Some(&layout), None, &[], |_| unreachable!()),
+            TargetPresence::Unknown
         );
     }
 
@@ -4791,16 +5860,110 @@ displayplacer "id:ABC enabled:true"
     }
 
     #[test]
-    fn failed_reconcile_retries_on_change_or_deadline() {
-        let now = Instant::now();
-        let failed = FailedReconcile {
-            activity: vec![(1, false)],
-            retry_at: now + Duration::from_secs(30),
+    fn reconcile_retries_on_change_or_deadline() {
+        let activity = |layout| DisplayActivity {
+            layout,
+            links: Some(vec![(42, 7)]),
+            wake_pending: false,
+            wake_hold: false,
         };
-        assert!(failed.waiting(&[(1, false)], now + Duration::from_secs(5)));
-        assert!(!failed.waiting(&[(1, true)], now));
-        assert!(!failed.waiting(&[], now));
-        assert!(!failed.waiting(&[(1, false)], now + Duration::from_secs(30)));
+        let now = Instant::now();
+        let last = ReconcileDeadline {
+            activity: activity(vec![(1, false)]),
+            next: now + Duration::from_secs(30),
+        };
+        assert!(!last.due(&activity(vec![(1, false)]), now + Duration::from_secs(5)));
+        assert!(last.due(&activity(vec![(1, true)]), now));
+        assert!(last.due(
+            &DisplayActivity {
+                links: Some(vec![]),
+                ..activity(vec![(1, false)])
+            },
+            now
+        ));
+        assert!(last.due(&activity(vec![(1, false)]), now + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn coalescing_preserves_the_last_physical_transition_per_display() {
+        let mut changes = BTreeMap::new();
+        for (display, flags) in [
+            (5, K_CG_DISPLAY_REMOVE_FLAG),
+            (1, K_CG_DISPLAY_DISABLED_FLAG),
+            (5, 1),
+            (5, K_CG_DISPLAY_DISABLED_FLAG),
+            (5, K_CG_DISPLAY_ENABLED_FLAG),
+        ] {
+            record_display_change(&mut changes, DisplayChange { display, flags });
+        }
+        assert!(changes[&5].is_display_loss());
+        assert_ne!(changes[&5].flags & K_CG_DISPLAY_REMOVE_FLAG, 0);
+        record_display_change(
+            &mut changes,
+            DisplayChange {
+                display: 5,
+                flags: K_CG_DISPLAY_ADD_FLAG,
+            },
+        );
+        record_display_change(
+            &mut changes,
+            DisplayChange {
+                display: 5,
+                flags: K_CG_DISPLAY_ENABLED_FLAG,
+            },
+        );
+        assert_ne!(changes[&5].flags & K_CG_DISPLAY_ADD_FLAG, 0);
+        assert!(!changes[&5].is_display_loss());
+        assert!(changes[&1].is_display_loss());
+    }
+
+    #[test]
+    fn active_saved_link_missing_from_the_os_layout_uses_the_shorter_fallback() {
+        let activity = DisplayActivity {
+            layout: vec![(1, true)],
+            links: Some(vec![(1, 42)]),
+            wake_pending: false,
+            wake_hold: false,
+        };
+        let mut external = external_display(true);
+        external.serial_id = Some("s42".into());
+        let targets = [MonitorTarget::from_display(&external).unwrap()];
+        let builtin = internal_display(true);
+        assert!(
+            activity.waiting_for_target(&parsed_with_displays(vec![builtin.clone()]), &targets)
+        );
+        assert!(
+            !activity.waiting_for_target(&parsed_with_displays(vec![builtin, external]), &targets)
+        );
+    }
+
+    #[test]
+    fn missed_reconnect_needs_a_new_physical_link_with_the_same_serial() {
+        let mut display = external_display(true);
+        display.serial_id = Some("s42".to_owned());
+        assert!(!newly_connected(&display, &[(1, 42)], &[(1, 42), (2, 7)]));
+        assert!(newly_connected(&display, &[(1, 42)], &[(2, 42)]));
+        display.serial_id = Some("s0".to_owned());
+        assert!(!newly_connected(&display, &[], &[(2, 0)]));
+    }
+
+    #[test]
+    fn command_capture_drains_large_stdout_and_stderr_and_times_out() {
+        let result = run_command_with_timeout(
+            "/bin/sh",
+            &[
+                "-c",
+                "head -c 512000 /dev/zero; head -c 512000 /dev/zero >&2",
+            ],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout.len(), 512000);
+        assert_eq!(result.stderr.len(), 512000);
+        let error =
+            run_command_with_timeout("/bin/sleep", &["30"], Duration::from_millis(30)).unwrap_err();
+        assert!(error.to_string().contains("timed out"));
     }
 
     #[test]
@@ -4832,6 +5995,79 @@ displayplacer "id:ABC enabled:true"
         assert!(!unplugged.matches_idle_layout(&[], &targets));
         let both_on = parsed_with_displays(vec![internal_display(true), external_display(true)]);
         assert!(!both_on.matches_idle_layout(&[(1, true), (2, true)], &targets));
+    }
+
+    #[test]
+    fn raw_watch_rejects_a_removed_target_through_stale_lists_until_an_actual_add() {
+        for selector in ["2", "EXTERNAL", "s456"] {
+            let mut history = WatchLosses::default();
+            let original =
+                || parsed_with_displays(vec![internal_display(true), external_display(true)]);
+            let event = |id, flags| BTreeMap::from([(id, DisplayChange { display: id, flags })]);
+            history.filter_layout(&mut original(), Some(selector));
+            assert!(
+                history
+                    .update(&event(1, K_CG_DISPLAY_REMOVE_FLAG), Some(selector))
+                    .is_empty()
+            );
+            assert_eq!(
+                history.update(&event(2, K_CG_DISPLAY_REMOVE_FLAG), Some(selector)),
+                [2]
+            );
+            for flags in [0, K_CG_DISPLAY_ENABLED_FLAG] {
+                history.update(&event(2, flags), Some(selector));
+                let mut stale = original();
+                history.filter_layout(&mut stale, Some(selector));
+                assert!(stale.displays.iter().all(Display::is_internal));
+            }
+            history.update(&event(2, K_CG_DISPLAY_ADD_FLAG), Some(selector));
+            let mut reattached = original();
+            history.filter_layout(&mut reattached, Some(selector));
+            assert_eq!(reattached.displays.len(), 2);
+        }
+    }
+
+    #[test]
+    fn raw_watch_pins_contextual_selector_across_a_reused_id_and_follows_its_stable_target() {
+        let mut history = WatchLosses::default();
+        let mut first = parsed_with_displays(vec![external_display(true)]);
+        history.filter_layout(&mut first, Some("2"));
+        let event = DisplayChange {
+            display: 2,
+            flags: K_CG_DISPLAY_REMOVE_FLAG,
+        };
+        history.update(&BTreeMap::from([(2, event)]), Some("2"));
+        history.filter_layout(
+            &mut parsed_with_displays(vec![internal_display(true)]),
+            Some("2"),
+        );
+        let mut replacement = external_display(true);
+        replacement.persistent_id = Some("REPLACEMENT".into());
+        let mut second = parsed_with_displays(vec![replacement]);
+        history.filter_layout(&mut second, Some("2"));
+        assert_eq!(second.displays.len(), 1);
+        assert!(history.raw_ids.is_empty());
+        let mut original = external_display(true);
+        original.contextual_id = Some("7".into());
+        let mut reattached = parsed_with_displays(vec![original]);
+        history.filter_layout(&mut reattached, Some("2"));
+        assert!(history.raw_ids.contains_key(&7));
+    }
+
+    #[test]
+    fn raw_watch_numeric_serial_selects_the_serial_and_never_the_contextual_id() {
+        let mut history = WatchLosses {
+            serial_selector: true,
+            ..Default::default()
+        };
+        let mut other = external_display(true);
+        other.persistent_id = Some("other".into());
+        other.contextual_id = Some("7".into());
+        other.serial_id = Some("s2".into());
+        let mut layout = parsed_with_displays(vec![external_display(true), other]);
+        history.filter_layout(&mut layout, Some("2"));
+        assert_eq!(history.raw_ids.keys().copied().collect::<Vec<_>>(), [7]);
+        assert!(history.pinned_contextual.is_none());
     }
 
     #[test]
