@@ -6,7 +6,7 @@ use super::{
     disable_internal_from_snapshot, fresh_guard_presence, load_displayplacer, load_targets,
     log_event, normalized_persistent_identity, pending_internal_recovery, pending_wake_restore,
     periodic_guard, probe_display_active, read_clamshell_state, read_support_file,
-    restore_after_display_loss, restore_internal_only_safety, safety_targets,
+    restore_after_display_losses, restore_internal_only_safety, safety_targets,
     same_display_identity, state_value_from_body, support_file_path, try_lock_display_mutation,
     wake_auto_disable_hold,
 };
@@ -74,17 +74,49 @@ fn added_since(adds: &VecDeque<(u32, u64)>, id: u32, since: u64) -> bool {
         .any(|&(stored, time)| stored == id && time > since)
 }
 
-fn corroborated_after_wake(target: &Display, id: u32, hold: Option<u64>) -> bool {
-    let Some(since) = hold else {
-        return true;
-    };
-    if RECENT_ADDS
-        .lock()
-        .is_ok_and(|adds| added_since(&adds, id, since))
-    {
-        return true;
+// A validated Thunderbolt endpoint with an unknown DP role needs both
+// native identity and the original trained transport across the off commit.
+enum DriveProof {
+    Activity,
+    Tunnel {
+        link: periodic_guard::Link,
+        target: MonitorTarget,
+    },
+}
+
+impl DriveProof {
+    fn for_target(
+        display: &Display,
+        id: u32,
+        hold: Option<u64>,
+        saved: Option<&[MonitorTarget]>,
+    ) -> Option<Self> {
+        if hold.is_none_or(|since| {
+            RECENT_ADDS
+                .lock()
+                .is_ok_and(|adds| added_since(&adds, id, since))
+        }) {
+            return Some(Self::Activity);
+        }
+        let target = MonitorTarget::from_display(display)?;
+        let link = periodic_guard::read_link(std::slice::from_ref(&target))?;
+        if !link.is_tunnel() {
+            return Some(Self::Activity);
+        }
+        if saved.is_some_and(|targets| !targets.iter().any(|t| t.matches_tunnel_identity(display)))
+        {
+            return None;
+        }
+        Some(Self::Tunnel { link, target })
     }
-    MonitorTarget::from_display(target).is_some_and(|t| periodic_guard::live_saved_link(&[t]))
+
+    fn driven(&self, id: u32) -> AppResult<bool> {
+        match self {
+            Self::Activity => probe_display_active(id),
+            Self::Tunnel { link, target } => Ok(super::probe_active(Some(id), Some(target))?
+                && periodic_guard::read_link(std::slice::from_ref(target)).as_ref() == Some(link)),
+        }
+    }
 }
 
 fn rescue_pending() -> AppResult<bool> {
@@ -124,21 +156,25 @@ fn try_writer(mode: ActionMode) -> AppResult<Option<File>> {
     }
 }
 
+pub(super) fn same_external_display(d: &Display, original: &Display) -> bool {
+    if d.is_internal() || d.remembered_absent || !original.has_stable_identity() {
+        return false;
+    }
+    // A conflicting UUID identifies a different monitor even if a serial is duplicated.
+    match (
+        normalized_persistent_identity(d.persistent_id.as_deref()),
+        normalized_persistent_identity(original.persistent_id.as_deref()),
+    ) {
+        (Some(current), Some(previous)) => current == previous,
+        _ => same_display_identity(d, original),
+    }
+}
+
 fn same_external<'a>(layout: &'a ParsedDisplayplacer, original: &Display) -> Option<&'a Display> {
-    layout.displays.iter().find(|d| {
-        if d.is_internal() || d.remembered_absent || !original.has_stable_identity() {
-            return false;
-        }
-        // Two consecutive snapshots with conflicting persistent IDs can be
-        // different monitors even when their firmware reports the same serial.
-        match (
-            normalized_persistent_identity(d.persistent_id.as_deref()),
-            normalized_persistent_identity(original.persistent_id.as_deref()),
-        ) {
-            (Some(current), Some(previous)) => current == previous,
-            _ => same_display_identity(d, original),
-        }
-    })
+    layout
+        .displays
+        .iter()
+        .find(|d| same_external_display(d, original))
 }
 
 fn target_is_driven(
@@ -196,14 +232,14 @@ pub(super) fn disable(
         }
         if let Some(id) = target.contextual_display_id()
             && original.contextual_display_id() == Some(id)
-            && corroborated_after_wake(target, id, hold)
-            && probe_display_active(id)?
+            && let Some(proof) = DriveProof::for_target(target, id, hold, configured.as_deref())
+            && proof.driven(id)?
         {
-            driven = Some((target, id));
+            driven = Some((target, id, proof));
             break;
         }
     }
-    let Some((target, id)) = driven else {
+    let Some((target, id, proof)) = driven else {
         return Ok(AutoWatchAction::None);
     };
     let wake_pending = rescue_pending()?;
@@ -225,9 +261,16 @@ pub(super) fn disable(
     // A physical disconnect can still race the OS configuration call. Even an error
     // (such as a timed-out client) can follow a committed write. Verify both panels
     // before releasing the writer, then route a lost screen through urgent recovery.
-    let verify = || -> AppResult<(bool, bool)> {
+    let tunnel_target = matches!(proof, DriveProof::Tunnel { .. }).then_some(target);
+    let mut observed_ids = vec![id];
+    let mut verify = || -> AppResult<(bool, bool)> {
         let layout = load_displayplacer()?;
-        let external_driven = target_is_driven(&layout, target, probe_display_active)?;
+        let external_driven = target_is_driven(&layout, target, |current| {
+            if tunnel_target.is_some() && !observed_ids.contains(&current) {
+                observed_ids.push(current);
+            }
+            proof.driven(current)
+        })?;
         let internal_enabled = layout
             .displays
             .iter()
@@ -288,7 +331,7 @@ pub(super) fn disable(
                 ));
             }
             drop(lock);
-            let action = restore_after_display_loss(id, mode, verbose)?;
+            let action = restore_after_display_losses(&observed_ids, mode, verbose, tunnel_target)?;
             result?;
             Ok(action)
         }
@@ -315,8 +358,8 @@ pub(super) fn release_settled_wake_hold() -> AppResult<()> {
                 && d.is_enabled()
                 && targets.iter().any(|t| t.matches_display(d))
                 && d.contextual_display_id().is_some_and(|id| {
-                    corroborated_after_wake(d, id, hold)
-                        && probe_display_active(id).unwrap_or(false)
+                    DriveProof::for_target(d, id, hold, Some(&targets))
+                        .is_some_and(|proof| proof.driven(id).unwrap_or(false))
                 })
         })
     {
@@ -337,6 +380,22 @@ mod tests {
             enabled: Some(true),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn tunneled_endpoint_requires_matching_native_uuid_and_transport_serial() {
+        let mut display = external("lg-uuid");
+        display.serial_id = Some("s4242".into());
+        let target = MonitorTarget::from_display(&display).unwrap();
+        display.persistent_id = Some("LG-UUID".into());
+        assert!(target.matches_tunnel_identity(&display));
+        display.persistent_id = Some("dummy-reusing-the-id-and-serial".into());
+        assert!(!target.matches_tunnel_identity(&display));
+        display.persistent_id = Some("lg-uuid".into());
+        display.serial_id = Some("s4243".into());
+        assert!(!target.matches_tunnel_identity(&display));
+        display.serial_id = None;
+        assert!(!target.matches_tunnel_identity(&display));
     }
 
     #[test]

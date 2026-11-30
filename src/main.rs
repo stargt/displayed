@@ -278,6 +278,16 @@ impl MonitorTarget {
         )
     }
 
+    fn matches_tunnel_identity(&self, display: &Display) -> bool {
+        // Both the transport serial and the registered native UUID are needed.
+        let uuid = normalized_persistent_identity(self.persistent_id.as_deref());
+        let serial = hardware_serial(self.serial_id.as_deref());
+        uuid.is_some()
+            && uuid == normalized_persistent_identity(display.persistent_id.as_deref())
+            && serial.is_some()
+            && serial == hardware_serial(display.serial_id.as_deref())
+    }
+
     fn same_identity(&self, other: &MonitorTarget) -> bool {
         if same_stable_display_identity(
             self.persistent_id.as_deref(),
@@ -542,18 +552,24 @@ fn run() -> AppResult<()> {
         // while a post-wake safety hold exists, so a stale enabled target cannot immediately
         // switch the recovered built-in panel off again.
         "__probe-display-active" => {
-            let display_id = args
-                .next()
-                .ok_or("__probe-display-active requires a display id")?
-                .parse::<CGDirectDisplayID>()?;
-            if args.next().is_some() {
-                return Err("__probe-display-active accepts exactly one display id".into());
-            }
-            std::process::exit(if display_active_in_process(display_id) {
-                0
+            let selector = args.next().ok_or("missing display selector")?;
+            let id = if selector == "any" {
+                None
             } else {
-                1
-            });
+                Some(selector.parse()?)
+            };
+            let target = args
+                .next()
+                .map(|row| parse_target_line(&row).ok_or("invalid active display identity"))
+                .transpose()?;
+            if args.next().is_some() {
+                return Err("unexpected active display probe arguments".into());
+            }
+            let active = match target {
+                Some(target) => current_target_active(id, &target)?,
+                None => display_active_in_process(id.ok_or("missing display id")?),
+            };
+            std::process::exit(if active { 0 } else { 1 });
         }
         // Internal-only: fresh-process probe classifying the online display list into
         // external_present / builtin_present, reported on stdout with exit 0. Same
@@ -943,7 +959,7 @@ fn interactive_mode() -> AppResult<()> {
         // A queued wake or layout refresh must not delay a real removal.
         let losses = external_losses(&changes);
         let loss_result = (!losses.is_empty()).then(|| {
-            restore_after_display_losses(&losses, ActionMode::Execute, false)
+            restore_after_display_losses(&losses, ActionMode::Execute, false, None)
                 .map(|action| (action, None))
         });
         let mut woke = false;
@@ -1186,7 +1202,7 @@ fn reconcile_ui_layout(
             .iter()
             .any(|d| d.is_internal() && d.is_enabled())
     {
-        restore_after_display_losses(&stale, ActionMode::Execute, false)?
+        restore_after_display_losses(&stale, ActionMode::Execute, false, None)?
     } else if targets.is_empty() {
         match no_enabled_display_safety_action_for_state(layout) {
             AutoWatchAction::RestoredInternal => {
@@ -2141,24 +2157,17 @@ fn safety_targets(reason: &str, mode: ActionMode) -> Option<Vec<MonitorTarget>> 
         .ok()
 }
 
-fn restore_after_display_loss(
-    id: CGDirectDisplayID,
-    mode: ActionMode,
-    verbose: bool,
-) -> AppResult<AutoWatchAction> {
-    restore_after_display_losses(&[id], mode, verbose)
-}
-
 fn restore_after_display_losses(
     ids: &[CGDirectDisplayID],
     mode: ActionMode,
     verbose: bool,
+    tunnel_target: Option<&Display>,
 ) -> AppResult<AutoWatchAction> {
-    reconcile_safety("external-loss", ids, mode, verbose, None)
+    reconcile_safety("external-loss", ids, mode, verbose, None, tunnel_target)
 }
 
 fn restore_internal_safety(mode: ActionMode, verbose: bool) -> AppResult<AutoWatchAction> {
-    reconcile_safety("watch", &[], mode, verbose, None)
+    reconcile_safety("watch", &[], mode, verbose, None, None)
 }
 
 fn reconcile_safety(
@@ -2167,6 +2176,7 @@ fn reconcile_safety(
     mode: ActionMode,
     verbose: bool,
     failed_lookup: Option<Box<dyn std::error::Error>>,
+    tunnel_target: Option<&Display>,
 ) -> AppResult<AutoWatchAction> {
     let lid = read_clamshell_state(verbose);
     if lid == ClamshellState::Closed {
@@ -2195,7 +2205,7 @@ fn reconcile_safety(
         Some(error) => Err(error),
         None => load_displayplacer_with_timeout(BUILTIN_PROBE_TIMEOUT),
     };
-    check.run(first).map(|(_, action)| action)
+    check.run(first, tunnel_target).map(|(_, action)| action)
 }
 
 fn guard(args: Vec<String>) -> AppResult<()> {
@@ -2262,7 +2272,7 @@ fn check_internal_guard(
         targets: targets.as_deref(),
         lost: &[],
     }
-    .run(load_displayplacer_with_timeout(BUILTIN_PROBE_TIMEOUT))?;
+    .run(load_displayplacer_with_timeout(BUILTIN_PROBE_TIMEOUT), None)?;
     if verbose {
         println!("guard: reason={reason} action={action:?}");
     }
@@ -2282,10 +2292,18 @@ impl SafetyCheck<'_> {
     fn run(
         &self,
         mut layout: AppResult<ParsedDisplayplacer>,
+        tunnel_target: Option<&Display>,
     ) -> AppResult<(Option<ParsedDisplayplacer>, AutoWatchAction)> {
         let mut recovered_targets = None;
         let mut attempt = 1;
         loop {
+            // A removed tunnel can still be reported as active under a new ID.
+            // Never use that same monitor as the alternative to restoring the built-in.
+            if let (Some(lost), Ok(parsed)) = (tunnel_target, &mut layout) {
+                parsed
+                    .displays
+                    .retain(|d| !automatic_off::same_external_display(d, lost));
+            }
             let targets = self.targets.or(recovered_targets.as_deref());
             let target = target_presence(layout.as_ref().ok(), targets, self.lost, display_active);
             if let Err(err) = &layout {
@@ -2516,7 +2534,7 @@ fn run_wake_recovery_once(reason: &str, mode: ActionMode, verbose: bool) -> AppR
             targets: targets.as_deref(),
             lost: &[],
         }
-        .run(load_displayplacer_with_timeout(BUILTIN_PROBE_TIMEOUT))?;
+        .run(load_displayplacer_with_timeout(BUILTIN_PROBE_TIMEOUT), None)?;
         if mode == ActionMode::Execute {
             clear_pending_wake_restore()?;
         }
@@ -3337,6 +3355,7 @@ fn load_displayplacer_for_auto_watch(
             mode,
             verbose,
             Some(error),
+            None,
         )?)),
     }
 }
@@ -3393,14 +3412,31 @@ fn display_active_in_process(display_id: CGDirectDisplayID) -> bool {
 }
 
 fn probe_display_active(display_id: CGDirectDisplayID) -> AppResult<bool> {
+    probe_active(Some(display_id), None)
+}
+
+// A contextual ID may point at a different display after reconfiguration. This
+// probe binds identity and activity to the very same ID in one fresh process.
+// A guard without a layout may look up the stable identity among all online IDs.
+fn current_target_active(id: Option<CGDirectDisplayID>, target: &MonitorTarget) -> AppResult<bool> {
+    Ok(query_online_display_ids()?.into_iter().any(|current| {
+        id.is_none_or(|wanted| wanted == current)
+            && !display_is_builtin(current)
+            && display_active_in_process(current)
+            && target.matches_tunnel_identity(&current_external_identity(current))
+    }))
+}
+
+fn probe_active(id: Option<CGDirectDisplayID>, target: Option<&MonitorTarget>) -> AppResult<bool> {
     let executable = env::current_exe()?;
     let probe = executable.to_str().ok_or("invalid display probe path")?;
-    let id = display_id.to_string();
-    let output = run_command_with_timeout(
-        probe,
-        &["__probe-display-active", &id],
-        BUILTIN_PROBE_TIMEOUT,
-    )?;
+    let id = id.map_or_else(|| "any".into(), |id| id.to_string());
+    let serialized = target.map(target_to_line);
+    let mut args = vec!["__probe-display-active", &id];
+    if let Some(row) = serialized.as_deref() {
+        args.push(row);
+    }
+    let output = run_command_with_timeout(probe, &args, BUILTIN_PROBE_TIMEOUT)?;
     match output.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -3793,7 +3829,7 @@ impl WatchLosses {
                     ));
                 }
             }
-            return restore_after_display_losses(&losses, mode, true);
+            return restore_after_display_losses(&losses, mode, true, None);
         }
         let mut layout = match load_displayplacer_for_auto_watch(mode, true)? {
             Ok(parsed) => parsed,
@@ -3826,7 +3862,7 @@ impl WatchLosses {
                 .any(|d| d.is_internal() && d.is_enabled())
         {
             let lost: Vec<_> = self.removed.keys().copied().collect();
-            return restore_after_display_losses(&lost, mode, true);
+            return restore_after_display_losses(&lost, mode, true, None);
         }
         if raw.is_some() {
             let candidates: Vec<_> = layout

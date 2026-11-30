@@ -157,7 +157,11 @@ With the lid open, the guard identifies saved monitors from a fresh
 hardware serial, it can confirm the same physical link on later intervals
 through the I/O Registry. This requires an active source, hot-plug detect high,
 a single sink, a trained link and the same registry entry and serial as the
-last full check. It repeats the full check after five minutes. A missing or
+last full check. Some Thunderbolt monitors, including the LG UltraFine 5K,
+report an unknown DisplayPort role. To use such a link as evidence after
+wake, the watcher verifies its active Thunderbolt parent and the exact
+screen that macOS is driving. It checks the link again after automatic off.
+The guard repeats the full check after five minutes. A missing or
 changed link, an unsupported monitor, a new wake cycle or an unreadable
 snapshot uses the full guard immediately. The one-shot guard needs no resident
 helper.

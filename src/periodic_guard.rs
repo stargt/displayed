@@ -99,9 +99,10 @@ impl Wake {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Link {
+pub(super) struct Link {
     entry: u64,
     serial: String,
+    tunnel_uuid: Option<String>,
 }
 
 impl Link {
@@ -110,29 +111,79 @@ impl Link {
             let serial = format!("s{}", p.serial);
             targets
                 .iter()
-                .any(|t| t.serial_id.as_deref() == Some(&serial))
-                .then_some(Self {
-                    entry: p.entry,
-                    serial,
+                .filter(|t| t.serial_id.as_deref() == Some(&serial))
+                .find_map(|t| {
+                    let tunnel_uuid = if p.source {
+                        None
+                    } else {
+                        Some(super::normalized_persistent_identity(
+                            t.persistent_id.as_deref(),
+                        )?)
+                    };
+                    Some(Self {
+                        entry: p.entry,
+                        serial: serial.clone(),
+                        tunnel_uuid,
+                    })
                 })
         })
     }
 
+    pub(super) fn is_tunnel(&self) -> bool {
+        self.tunnel_uuid.is_some()
+    }
+
+    fn target<'a>(&self, targets: &'a [MonitorTarget]) -> Option<&'a MonitorTarget> {
+        targets.iter().find(|t| {
+            t.serial_id.as_deref() == Some(&self.serial)
+                && self.tunnel_uuid.as_ref().is_none_or(|uuid| {
+                    super::normalized_persistent_identity(t.persistent_id.as_deref()).as_ref()
+                        == Some(uuid)
+                })
+        })
+    }
+
+    fn layout_target<'a>(
+        &self,
+        display: &super::Display,
+        targets: &'a [MonitorTarget],
+    ) -> Option<&'a MonitorTarget> {
+        if display.remembered_absent
+            || !display.is_enabled()
+            || display.is_internal()
+            || display.serial_id.as_deref() != Some(&self.serial)
+        {
+            return None;
+        }
+        if self.is_tunnel() {
+            self.target(targets)
+                .filter(|t| t.matches_tunnel_identity(display))
+        } else {
+            targets.iter().find(|t| t.matches_display(display))
+        }
+    }
+
     fn confirmed(&self, parsed: &ParsedDisplayplacer, targets: &[MonitorTarget]) -> bool {
         parsed.displays.iter().any(|d| {
-            !d.remembered_absent
-                && d.is_enabled()
-                && !d.is_internal()
-                && d.serial_id.as_deref() == Some(&self.serial)
-                && targets.iter().any(|t| t.matches_display(d))
+            self.layout_target(d, targets).is_some_and(|t| {
+                // The one-shot guard already has a fresh CG session for this full check.
+                !self.is_tunnel()
+                    || d.contextual_display_id().is_some_and(|id| {
+                        super::current_target_active(Some(id), t).unwrap_or(false)
+                    })
+            })
         })
     }
     fn key(&self, wake: &Wake) -> String {
-        format!("{} {} {}", wake.token(), self.entry, self.serial)
+        let mut key = format!("{} {} {}", wake.token(), self.entry, self.serial);
+        if let Some(uuid) = &self.tunnel_uuid {
+            key.push_str(&format!(" tunnel:{uuid}"));
+        }
+        key
     }
 }
 
-fn read_link(targets: &[MonitorTarget]) -> Option<Link> {
+pub(super) fn read_link(targets: &[MonitorTarget]) -> Option<Link> {
     if targets.is_empty() {
         return None;
     }
@@ -140,7 +191,14 @@ fn read_link(targets: &[MonitorTarget]) -> Option<Link> {
 }
 
 pub(super) fn live_saved_link(targets: &[MonitorTarget]) -> bool {
-    read_link(targets).is_some()
+    let Some(link) = read_link(targets) else {
+        return false;
+    };
+    !link.is_tunnel()
+        || (link
+            .target(targets)
+            .is_some_and(|target| super::probe_active(None, Some(target)).unwrap_or(false))
+            && read_link(targets) == Some(link))
 }
 
 pub(super) fn verified_active_saved_target(targets: &[MonitorTarget]) -> bool {
@@ -156,13 +214,16 @@ pub(super) fn verified_active_saved_target(targets: &[MonitorTarget]) -> bool {
             return false;
         }
     };
-    let active = parsed.displays.iter().any(|display| {
-        !display.remembered_absent
-            && !display.is_internal()
-            && display.is_enabled()
-            && display.serial_id.as_deref() == Some(&link.serial)
-            && targets.iter().any(|target| target.matches_display(display))
-            && display.contextual_display_id().is_some_and(display_active)
+    let active = parsed.displays.iter().any(|d| {
+        link.layout_target(d, targets)
+            .zip(d.contextual_display_id())
+            .is_some_and(|(target, id)| {
+                if link.is_tunnel() {
+                    super::probe_active(Some(id), Some(target)).unwrap_or(false)
+                } else {
+                    display_active(id)
+                }
+            })
     });
     active && read_link(targets) == Some(link)
 }
@@ -238,12 +299,20 @@ fn missing_verified_port(
     let entry: u64 = fields.next()?.parse().ok()?;
     let serial = fields.next()?;
     let number = serial.strip_prefix('s')?.parse::<u32>().ok()?;
+    let tunnel_uuid = match fields.next() {
+        Some(field) => Some(field.strip_prefix("tunnel:")?),
+        None => None,
+    };
     if fields.next().is_some()
         || cycle != wake.token()
         || now.checked_sub(checked)? > RECHECK_SECS + 60
-        || !targets
-            .iter()
-            .any(|t| t.serial_id.as_deref() == Some(serial))
+        || !targets.iter().any(|t| {
+            t.serial_id.as_deref() == Some(serial)
+                && tunnel_uuid.is_none_or(|uuid| {
+                    super::normalized_persistent_identity(t.persistent_id.as_deref()).as_deref()
+                        == Some(uuid)
+                })
+        })
         || ports.iter().any(|p| p.entry == entry || p.serial == number)
     {
         return None;
@@ -487,6 +556,7 @@ mod tests {
         active: true,
         high: true,
         source: true,
+        tunneled: false,
         sinks: 1,
         lanes: 4,
         rate: 3,
@@ -508,7 +578,8 @@ mod tests {
             Link::from_ports(&[PORT], &[saved()]),
             Some(Link {
                 entry: 35,
-                serial: "s4242".into()
+                serial: "s4242".into(),
+                tunnel_uuid: None,
             })
         );
         for invalid in [
@@ -583,6 +654,22 @@ mod tests {
             missing_verified_port(stamp, &wake, &target, when, ports)
         };
         assert_eq!(missing(proof, 101, &[]), Some(4242));
+        assert_eq!(
+            missing("100 A:other 35 s4242 tunnel:external-uuid", 101, &[]),
+            Some(4242)
+        );
+        assert_eq!(
+            missing(
+                "unsettled 100 A:other 35 s4242 tunnel:external-uuid",
+                101,
+                &[]
+            ),
+            Some(4242)
+        );
+        assert_eq!(
+            missing("100 A:other 35 s4242 tunnel:replaced-uuid", 101, &[]),
+            None
+        );
         assert_eq!(
             missing("unsettled 100 A:other 35 s4242", 103, &[]),
             Some(4242)

@@ -12,6 +12,8 @@ unsafe extern "C" {
     fn IOIteratorNext(iter: u32) -> u32;
     fn IOIteratorIsValid(iter: u32) -> u32;
     fn IORegistryEntryGetRegistryEntryID(entry: u32, id: *mut u64) -> i32;
+    fn IORegistryEntryGetParentEntry(entry: u32, plane: *const c_char, parent: *mut u32) -> i32;
+    fn IOObjectConformsTo(object: u32, class: *const c_char) -> u32;
     fn IORegistryEntryCreateCFProperties(
         entry: u32,
         properties: *mut CFRef,
@@ -34,6 +36,35 @@ unsafe extern "C" {
 }
 
 struct IoObject(u32);
+
+impl IoObject {
+    fn properties(&self) -> Option<Value> {
+        let mut properties = ptr::null();
+        if unsafe { IORegistryEntryCreateCFProperties(self.0, &mut properties, ptr::null(), 0) }
+            != 0
+            || properties.is_null()
+        {
+            return None;
+        }
+        Some(Value(properties))
+    }
+
+    fn has_active_cio_parent(&self) -> bool {
+        let mut parent = 0;
+        if unsafe { IORegistryEntryGetParentEntry(self.0, c"IOService".as_ptr(), &mut parent) } != 0
+            || parent == 0
+        {
+            return false;
+        }
+        let parent = IoObject(parent);
+        let cio = unsafe { IOObjectConformsTo(parent.0, c"IOPortTransportStateCIO".as_ptr()) != 0 };
+        cio && parent.properties().is_some_and(|p| {
+            p.get(c"Active") == unsafe { kCFBooleanTrue }
+                && p.text_is(c"TransportTypeDescription", c"CIO")
+        })
+    }
+}
+
 impl Drop for IoObject {
     fn drop(&mut self) {
         unsafe { IOObjectRelease(self.0) };
@@ -88,21 +119,31 @@ pub(super) struct Port {
     pub(super) active: bool,
     pub(super) high: bool,
     pub(super) source: bool,
+    pub(super) tunneled: bool,
     pub(super) sinks: u32,
     pub(super) lanes: u32,
     pub(super) rate: u32,
 }
 
 impl Port {
-    pub(super) fn trained_source(self) -> bool {
+    fn trained_sink(self) -> bool {
         self.active
             && self.high
-            && self.source
             && self.sinks == 1
             && self.lanes > 0
             && self.rate > 0
             && self.serial != 0
             && self.serial != u32::MAX
+    }
+
+    pub(super) fn trained_source(self) -> bool {
+        (self.source || self.tunneled) && self.trained_sink()
+    }
+
+    // A Thunderbolt DP tunnel may publish Unknown while driving the panel.
+    // Preserve that distinction for callers requiring explicit source evidence.
+    fn check_tunnel(&mut self, unknown: bool, active_cio_parent: impl FnOnce() -> bool) {
+        self.tunneled = unknown && !self.source && self.trained_sink() && active_cio_parent();
     }
 }
 
@@ -125,26 +166,25 @@ pub(super) fn ports() -> Option<Vec<Port>> {
         }
         let entry = IoObject(next);
         let mut id = 0;
-        let mut properties = ptr::null();
-        if unsafe { IORegistryEntryGetRegistryEntryID(entry.0, &mut id) } != 0
-            || unsafe {
-                IORegistryEntryCreateCFProperties(entry.0, &mut properties, ptr::null(), 0)
-            } != 0
-            || properties.is_null()
-        {
+        if unsafe { IORegistryEntryGetRegistryEntryID(entry.0, &mut id) } != 0 {
             return None;
         }
-        let properties = Value(properties);
-        ports.push(Port {
+        let properties = entry.properties()?;
+        let mut port = Port {
             entry: id,
             serial: properties.number(c"SerialNumber"),
             active: properties.get(c"Active") == unsafe { kCFBooleanTrue },
             high: properties.text_is(c"HPD_StateDescription", c"High"),
             source: properties.text_is(c"RoleDescription", c"Source"),
+            tunneled: false,
             sinks: properties.number(c"SinkCount"),
             lanes: properties.number(c"LaneCount"),
             rate: properties.number(c"LinkRate"),
+        };
+        port.check_tunnel(properties.text_is(c"RoleDescription", c"Unknown"), || {
+            entry.has_active_cio_parent()
         });
+        ports.push(port);
     }
     (unsafe { IOIteratorIsValid(iter.0) } != 0).then_some(ports)
 }
@@ -170,4 +210,56 @@ pub(super) fn activity_hint() -> Option<Vec<ActivityHint>> {
         .collect();
     active.sort_unstable();
     Some(active)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_role_requires_an_active_cio_parent_and_a_fully_trained_sink() {
+        let mut tunnel = Port {
+            entry: 17,
+            serial: 106901,
+            active: true,
+            high: true,
+            source: false,
+            tunneled: false,
+            sinks: 1,
+            lanes: 4,
+            rate: 3,
+        };
+        tunnel.check_tunnel(false, || panic!("explicit other role queried parent"));
+        assert!(!tunnel.trained_source());
+        tunnel.check_tunnel(true, || false);
+        assert!(!tunnel.trained_source());
+        tunnel.check_tunnel(true, || true);
+        assert!(!tunnel.source && tunnel.tunneled);
+        assert!(tunnel.trained_source());
+        for mut invalid in [
+            Port {
+                active: false,
+                ..tunnel
+            },
+            Port {
+                high: false,
+                ..tunnel
+            },
+            Port { sinks: 0, ..tunnel },
+            Port { sinks: 2, ..tunnel },
+            Port { lanes: 0, ..tunnel },
+            Port { rate: 0, ..tunnel },
+            Port {
+                serial: 0,
+                ..tunnel
+            },
+            Port {
+                serial: u32::MAX,
+                ..tunnel
+            },
+        ] {
+            invalid.check_tunnel(true, || panic!("untrained port queried parent"));
+            assert!(!invalid.tunneled && !invalid.trained_source());
+        }
+    }
 }
