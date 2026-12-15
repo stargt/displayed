@@ -166,16 +166,16 @@ impl Link {
     fn confirmed(&self, parsed: &ParsedDisplayplacer, targets: &[MonitorTarget]) -> bool {
         parsed.displays.iter().any(|d| {
             self.layout_target(d, targets).is_some_and(|t| {
-                // The one-shot guard already has a fresh CG session for this full check.
-                !self.is_tunnel()
+                (!super::screens::client() && !self.is_tunnel())
                     || d.contextual_display_id().is_some_and(|id| {
                         super::current_target_active(Some(id), t).unwrap_or(false)
                     })
             })
         })
     }
-    fn key(&self, wake: &Wake) -> String {
-        let mut key = format!("{} {} {}", wake.token(), self.entry, self.serial);
+    fn key(&self, wake: Option<&Wake>) -> String {
+        let token = wake.map_or_else(|| "unknown".to_string(), Wake::token);
+        let mut key = format!("{token} {} {}", self.entry, self.serial);
         if let Some(uuid) = &self.tunnel_uuid {
             key.push_str(&format!(" tunnel:{uuid}"));
         }
@@ -218,7 +218,7 @@ pub(super) fn verified_active_saved_target(targets: &[MonitorTarget]) -> bool {
         link.layout_target(d, targets)
             .zip(d.contextual_display_id())
             .is_some_and(|(target, id)| {
-                if link.is_tunnel() {
+                if link.is_tunnel() || super::screens::client() {
                     super::probe_active(Some(id), Some(target)).unwrap_or(false)
                 } else {
                     display_active(id)
@@ -296,6 +296,7 @@ fn missing_verified_port(
         .split_whitespace();
     let checked: u64 = fields.next()?.parse().ok()?;
     let cycle = fields.next()?;
+    let missing_cycle = cycle == "unknown" && proof.starts_with("unsettled ");
     let entry: u64 = fields.next()?.parse().ok()?;
     let serial = fields.next()?;
     let number = serial.strip_prefix('s')?.parse::<u32>().ok()?;
@@ -304,7 +305,7 @@ fn missing_verified_port(
         None => None,
     };
     if fields.next().is_some()
-        || cycle != wake.token()
+        || (!missing_cycle && cycle != wake.token())
         || now.checked_sub(checked)? > RECHECK_SECS + 60
         || !targets.iter().any(|t| {
             t.serial_id.as_deref() == Some(serial)
@@ -334,6 +335,12 @@ fn other_saved_output_is_driven(targets: &[MonitorTarget], lost_serial: u32) -> 
         .collect();
     if remaining.is_empty() {
         return false;
+    }
+    if super::screens::client() {
+        return remaining.iter().any(|t| {
+            live_saved_link(std::slice::from_ref(*t))
+                && super::probe_active(None, Some(t)).unwrap_or(false)
+        });
     }
     let Ok(layout) = load_displayplacer_with_timeout(BUILTIN_PROBE_TIMEOUT) else {
         return false;
@@ -383,20 +390,43 @@ fn recover_disappeared_port(
     // Let a re-enumerating transport publish its replacement entry. Only the
     // disputed case waits. If CoreGraphics also lost the screen, recover now.
     let identity = format!("s{serial}");
-    let same_screen = super::query_online_display_ids().ok().and_then(|ids| {
-        ids.into_iter().find(|&id| {
-            if super::display_is_builtin(id) || !super::display_active_in_process(id) {
-                return false;
-            }
-            let observed = super::current_external_identity(id);
-            targets.iter().any(|target| {
-                target.serial_id.as_deref() == Some(&identity) && target.matches_display(&observed)
+    let same_screen = if super::screens::client() {
+        super::screens::layout().ok().and_then(|layout| {
+            layout
+                .displays
+                .iter()
+                .find(|d| {
+                    !d.is_internal()
+                        && d.is_enabled()
+                        && targets.iter().any(|target| {
+                            target.serial_id.as_deref() == Some(&identity)
+                                && target.matches_display(d)
+                        })
+                })
+                .and_then(super::Display::contextual_display_id)
+        })
+    } else {
+        super::query_online_display_ids().ok().and_then(|ids| {
+            ids.into_iter().find(|&id| {
+                if super::display_is_builtin(id) || !super::display_active_in_process(id) {
+                    return false;
+                }
+                let observed = super::current_external_identity(id);
+                targets.iter().any(|target| {
+                    target.serial_id.as_deref() == Some(&identity)
+                        && target.matches_display(&observed)
+                })
             })
         })
-    });
+    };
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while same_screen.is_some_and(super::display_active_in_process)
-        && std::time::Instant::now() < deadline
+    while same_screen.is_some_and(|id| {
+        if super::screens::client() {
+            display_active(id)
+        } else {
+            super::display_active_in_process(id)
+        }
+    }) && std::time::Instant::now() < deadline
     {
         std::thread::sleep(Duration::from_millis(250));
         if !super::physical_link::ports().is_some_and(|ports| {
@@ -464,8 +494,11 @@ pub(super) fn run(verbose: bool) -> AppResult<()> {
     }
 
     let targets = safety_targets("launchd", mode);
-    let ports = if lid == ClamshellState::Open
-        && wake.is_some()
+    // A one-shot check may have no prior evidence if its first power query
+    // fails. Keep a confirmed physical identity for loss detection only. A
+    // missing wake or lid reading can never enable the cached fast path.
+    let settled = lid == ClamshellState::Open && wake.is_some();
+    let ports = if (settled || !super::screens::client())
         && targets.as_ref().is_some_and(|t| !t.is_empty())
     {
         super::physical_link::ports()
@@ -476,13 +509,17 @@ pub(super) fn run(verbose: bool) -> AppResult<()> {
         .as_deref()
         .zip(targets.as_deref())
         .and_then(|(ports, targets)| Link::from_ports(ports, targets));
-    let key = link.as_ref().zip(wake.as_ref()).map(|(l, w)| l.key(w));
+    let key = link.as_ref().map(|l| l.key(wake.as_ref()));
     let now = unix_timestamp()?;
     let cached = read_support_file(VERIFIED_LINK).ok().flatten();
-    if key
-        .as_ref()
-        .zip(cached.as_deref())
-        .is_some_and(|(key, saved)| fresh_match(saved, key, now))
+    // The shared worker can cheaply re-check the actual desktop every tick.
+    // Its continued existence is never evidence that the target is driven.
+    if settled
+        && !super::screens::client()
+        && key
+            .as_ref()
+            .zip(cached.as_deref())
+            .is_some_and(|(key, saved)| fresh_match(saved, key, now))
     {
         if verbose {
             println!("guard: saved display is on the verified physical link");
@@ -532,7 +569,8 @@ pub(super) fn run(verbose: bool) -> AppResult<()> {
                 .as_deref()
                 .is_some_and(|targets| read_link(targets) == Some(link))
             {
-                let _ = super::write_support_file(VERIFIED_LINK, &format!("{now} {key}"));
+                let prefix = if settled { "" } else { "unsettled " };
+                let _ = super::write_support_file(VERIFIED_LINK, &format!("{prefix}{now} {key}"));
             }
         });
     }
@@ -688,6 +726,17 @@ mod tests {
         );
         assert_eq!(missing(proof, 101, &[Port { entry: 36, ..PORT }]), None);
         assert_eq!(missing("100 B:other 35 s4242", 101, &[]), None);
+        assert_eq!(missing("100 unknown 35 s4242", 101, &[]), None);
+        assert_eq!(
+            missing("unsettled 100 unknown 35 s4242", 101, &[]),
+            Some(4242)
+        );
+        assert_eq!(missing("unsettled 100 B:other 35 s4242", 101, &[]), None);
+        assert!(!fresh_match(
+            "unsettled 100 unknown 35 s4242",
+            "unknown 35 s4242",
+            101
+        ));
         assert_eq!(missing(proof, 101 + RECHECK_SECS + 60, &[]), None);
         assert_eq!(missing_verified_port(proof, &wake, &[], 101, &[]), None);
     }

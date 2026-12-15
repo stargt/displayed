@@ -4,10 +4,12 @@
 BetterDisplay workflow of disconnecting the MacBook built-in display when a
 target external monitor is present.
 
-The current implementation uses `displayplacer` for visible display state and
-for disabling detected displays. It uses a native private-API restore path for
-bringing the built-in display back after it disappears from the normal
-CoreGraphics/displayplacer online list.
+With the user LaunchAgent installed, the guard owns one CoreGraphics worker
+for the login session. The TUI, `watch`, `list` and the guard share its
+connection. An external monitor must be verifiably driven before the watcher
+can turn the built-in panel off. Native recovery can enable a panel even when
+it has disappeared from the online list. Keep `displayplacer` installed for
+standalone operation, explicit diagnostic snapshots and emergency recovery.
 
 ## Install
 
@@ -91,7 +93,11 @@ cargo run -- watch --dry-run
 cargo run -- watch --target-serial s123456 --interval 60 --dry-run
 ```
 
-Remove `--dry-run` only after the generated `displayplacer` command looks right.
+Review the selected display before removing `--dry-run`. The installed guard
+uses native configuration for verified changes. The last enabled screen is
+protected even with `--force`. With the guard running, `list` uses the native
+screen list. Use `snapshot` when the full `displayplacer` restore command and
+raw diagnostic output are needed.
 When the built-in display is already disconnected, `watch` should stay quiet
 instead of treating the remaining external display as an error.
 
@@ -127,8 +133,9 @@ With a saved external monitor connected, the interactive watcher checks that the
 same monitor is enabled and actively driven immediately before disabling the
 built-in. Automatic writes are coordinated with the scheduled guard. After an
 off request the watcher verifies the resulting layout and starts recovery if
-the target disappeared during the change. If the command reports an error
-after applying the change, the watcher checks both screens in a fresh process.
+the target disappeared during the change. The worker also checks the target after the
+write and can undo it if the watcher disappears mid-transaction. An error
+after applying the change still requires verification of both screens.
 
 A burst of display notifications triggers a single evaluation. An external
 loss takes priority over automatic off. The built-in panel's own disable
@@ -152,26 +159,33 @@ watcher that has stopped or become unresponsive. On a new wake the scheduled
 guard checks the current lid and display state. Recovery remains pending
 while the lid is closed.
 
-With the lid open, the guard identifies saved monitors from a fresh
-`displayplacer list`. For a lit saved DisplayPort monitor with a reported
-hardware serial, it can confirm the same physical link on later intervals
-through the I/O Registry. This requires an active source, hot-plug detect high,
-a single sink, a trained link and the same registry entry and serial as the
-last full check. Some Thunderbolt monitors, including the LG UltraFine 5K,
-report an unknown DisplayPort role. To use such a link as evidence after
-wake, the watcher verifies its active Thunderbolt parent and the exact
-screen that macOS is driving. It checks the link again after automatic off.
-The guard repeats the full check after five minutes. A missing or
-changed link, an unsupported monitor, a new wake cycle or an unreadable
-snapshot uses the full guard immediately. The one-shot guard needs no resident
-helper.
+The scheduled guard checks the desktop every 30 seconds by default. It
+verifies the external UUID, hardware serial and a live DisplayPort transport.
+A trained link must have hot-plug detect high, one sink, lanes and a link
+rate. A Thunderbolt link reporting an unknown role also needs an active CIO
+parent. A sleeping screen can keep its current layout with the same
+physical identity. Sleep alone never authorizes switching off the panel.
+When the console is locked, a matching connected sink with hot-plug detect
+high and a zero link rate can defer an unnecessary restore. A missing sink
+or an unacknowledged wake still requires recovery checks.
 
-A failed monitor lookup leaves the target's presence unknown. If the built-in
-is off and an external screen is online, the guard checks for a live, trained
-link to the saved monitor. If the link cannot confirm it, it retries the list
-once before choosing recovery. A confirmed loss of the last target or an empty
-online screen list can start recovery immediately. A display-asleep built-in
-still counts as online during an ordinary idle check.
+The guard also listens for IOKit DisplayPort publication and termination.
+A notification triggers an immediate link check and up to five more over
+7.5 seconds while the serial and transport properties settle. These checks
+stop when the window ends. The normal 30-second guard also catches missed
+changes. Only a change in the physical state can trigger the extra recovery
+path. If CoreGraphics still lists only the active internal panel after the
+saved external link trains, the worker may request that the internal panel
+stay on once to refresh its view. Even if that request returns an error,
+the watcher must independently verify the live external screen and its
+physical link before turning the panel off.
+
+A missed unplug during sleep can leave CoreGraphics reporting a screen that no
+longer exists. The worker compares the kernel wake time with the last
+configuration it observed. Until a completed reconfiguration arrives, a
+pre-wake built-in row cannot suppress recovery. The guard checks the physical
+link independently of the desktop. If evidence is unavailable, it keeps
+the built-in on or attempts to enable it.
 
 Restoring the built-in retires the previously verified physical link. A
 reconnected monitor can acquire a new registry entry as its link trains.
@@ -179,9 +193,8 @@ If macOS still drives that same screen, the guard briefly waits for the new
 entry before acting on the missing old one.
 
 The guard records an outstanding internal recovery before attempting to
-enable the panel. A fresh process must see the built-in active before the
-operation succeeds. A closed lid leaves recovery pending. The next guard or
-watcher can finish it if the first process exits. A reconnected saved monitor
+enable the panel. A successful call still requires active-panel verification.
+A closed lid leaves recovery pending. The next guard or watcher can finish it if the first process exits. A reconnected saved monitor
 must have both a verified live physical link and an active matching screen to
 satisfy pending recovery on its own.
 
@@ -189,47 +202,51 @@ satisfy pending recovery on its own.
 displayed guard
 ```
 
-When interactive `displayed` is open, that same process is the only long-running
-watcher. It already watches CoreGraphics display changes and now also registers
-for macOS system power notifications. On `SystemWillSleep`, it records a pending
-wake restore under `~/Library/Application Support/displayed/` and acknowledges
-sleep immediately. It does not run a synchronous private display transaction in
-the sleep callback because lid-close can block that transaction for about ten
-seconds and still reject it.
+The interactive watcher and guard independently subscribe to macOS power
+notifications. On `SystemWillSleep`, they record a pending wake restore under
+`~/Library/Application Support/displayed/` and acknowledge sleep. The callback
+never waits for a private display transaction, which can stall on lid close.
 
 After `SystemHasPoweredOn`, a driven saved monitor on a freshly verified
 physical link can satisfy wake recovery. Otherwise the watcher gives the
-built-in a short grace period and restores it if necessary. A post-wake
-auto-off request needs stronger evidence because WindowServer can retain a
-pre-sleep external display. The watcher checks the saved monitor is active
-and requires either a matching trained physical link or a fresh add event for
-that display after wake. If neither is available, the built-in stays usable.
+built-in a short grace period and restores it if necessary. With the worker
+running, every automatic off requires a matching active display and a trained physical link. Neither a pre-sleep record nor
+an add notification alone can authorize it.
 
 ```sh
 displayed
 ```
 
-For crash/stuck recovery when the interactive process is not running or is not
-responding, install the launchd one-shot guard:
+Install the guard to keep recovery available after the terminal closes.
 
 ```sh
 displayed install-guard
 ```
 
-This is optional and is never installed automatically. If `displayed` is always
-kept running from a terminal, the terminal process already provides the primary
-watcher and power notifications; install the guard only if the extra crash/stuck
-fallback is wanted.
+This optional command installs one Aqua LaunchAgent at
+`~/Library/LaunchAgents/com.stargt.displayed.guard.plist`. The existing
+`guard --reason launchd --quiet` job supervises the worker and handles
+power notifications. The plist interval controls its periodic checks and
+allows launchd to start the job again if it exits. A direct `displayed guard`
+invocation still runs once. Restart the guard through `install-guard` when
+updating a running resident version.
 
-This writes one user LaunchAgent:
+The local socket in `~/Library/Application Support/displayed` is restricted
+to the owner. Its requests check the peer UID. The supervisor retains the
+recovery intent if the worker stops responding and replaces that worker.
+The TUI can exit and reconnect without closing the WindowServer client.
+If the worker cannot start, the guard blocks automatic off and checks for a
+usable panel or a verified external before accepting an external-only
+layout. In a standalone check, a link observed without reliable wake or
+lid information can help detect a later unplug. It cannot skip verification.
 
-- `~/Library/LaunchAgents/com.stargt.displayed.guard.plist`
-
-It runs `displayed guard --reason launchd --quiet` at load and every 30 seconds.
-It is not a kept-alive monitoring process; each run exits after the one-shot
-check. This still gives recovery coverage if the interactive TUI or `watch`
-exits, crashes, or gets stuck. If a pending wake marker remains after a crash,
-the first lid-open guard run follows the same active-panel recovery path.
+Short-lived display queries have left retained dead-name rights in
+WindowServer on the affected Mac. Routine checks through the shared
+worker avoid launching those clients. A worker crash or replacement,
+standalone operation, an explicit `snapshot` and emergency verification
+can still create separate connections. Check the worker's task-name right
+and actual panel recovery separately from the system-wide port count.
+Existing dead-names are outside this program's control.
 
 The plist bakes a `PATH` into `EnvironmentVariables` covering Homebrew
 (`/opt/homebrew/bin`, `/usr/local/bin`), the install-time `PATH`, and standard
@@ -249,10 +266,9 @@ Uninstall the launchd guard with:
 displayed uninstall-guard
 ```
 
-The launchd guard path is restore-only, so it preserves the intended auto-target
-behavior: saved external targets may still disable the internal display when they
-are definitely present, but a MacBook opened without a usable external display is
-forced back to an enabled internal display. This cannot cover pre-login/FileVault
+The scheduled policy only restores screens. A watcher must request automatic
+off and the worker rechecks the target before committing.
+This cannot cover pre-login/FileVault
 or OS/hardware failures before the user's LaunchAgents are allowed to run.
 
 ## Auto Targets
@@ -289,8 +305,7 @@ Safe reset only performs enabling/re-detection work:
 1. `SLSDetectDisplays()`
 2. `CGSConfigureDisplayEnabled(display_id:<remembered-display-id>, enabled:true)`
    for every remembered contextual display ID
-3. `displayplacer "id:<detected-disabled-display> enabled:true"` for any
-   detected disabled displays
+3. Enable detected disabled displays through the worker or `displayplacer`.
 
 It does not intentionally disable or rearrange displays.
 

@@ -91,6 +91,20 @@ impl DriveProof {
         hold: Option<u64>,
         saved: Option<&[MonitorTarget]>,
     ) -> Option<Self> {
+        if super::screens::client() {
+            // A resident CG snapshot can outlive an unplug, even across a
+            // missed callback. A mere ADD is never enough to authorize off.
+            let target = MonitorTarget::from_display(display)?;
+            if !target.matches_tunnel_identity(display)
+                || saved.is_some_and(|targets| {
+                    !targets.iter().any(|t| t.matches_tunnel_identity(display))
+                })
+            {
+                return None;
+            }
+            let link = periodic_guard::read_link(std::slice::from_ref(&target))?;
+            return Some(Self::Tunnel { link, target });
+        }
         if hold.is_none_or(|since| {
             RECENT_ADDS
                 .lock()
@@ -253,7 +267,11 @@ pub(super) fn disable(
         return Ok(AutoWatchAction::None);
     }
 
-    let result = disable_internal_from_snapshot(&fresh, None, mode, force, false, verbose);
+    let result = if super::screens::client() && mode == ActionMode::Execute {
+        super::screens::disable_for(target)
+    } else {
+        disable_internal_from_snapshot(&fresh, None, mode, force, false, verbose)
+    };
     if mode == ActionMode::DryRun {
         result?;
         return Ok(AutoWatchAction::DisabledInternal);

@@ -2,6 +2,7 @@ mod automatic_off;
 mod periodic_guard;
 mod physical_link;
 mod raw_watch;
+mod screens;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -59,7 +60,7 @@ type IoService = u32;
 type IoNotificationPortRef = *mut std::ffi::c_void;
 type IoReturn = i32;
 type Natural = u32;
-const K_CG_CONFIGURE_PERMANENTLY: i32 = 1;
+const K_CG_CONFIGURE_FOR_SESSION: i32 = 1;
 const K_CG_DISPLAY_ADD_FLAG: CGDisplayChangeSummaryFlags = 1 << 4;
 const K_CG_DISPLAY_REMOVE_FLAG: CGDisplayChangeSummaryFlags = 1 << 5;
 const K_CG_DISPLAY_ENABLED_FLAG: CGDisplayChangeSummaryFlags = 1 << 8;
@@ -406,6 +407,7 @@ enum WatchEvent {
 enum PowerEvent {
     SystemWillPowerOn,
     SystemHasPoweredOn,
+    TransportChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,6 +471,7 @@ impl Drop for DisplayEventRegistration {
 
 struct PowerEventRegistration {
     sender: *mut mpsc::Sender<PowerEvent>,
+    links: Vec<physical_link::IoObject>,
     notification_port: IoNotificationPortRef,
     notifier: IoObject,
     root_port: IoConnect,
@@ -487,6 +490,7 @@ impl Drop for PowerEventRegistration {
             }
             // Finish any callback already using the sender or root connection.
             dispatch_sync_f(self.queue, std::ptr::null_mut(), drained);
+            self.links.clear();
             if self.root_port != 0 {
                 POWER_ROOT_PORT.store(0, Ordering::SeqCst);
                 IOServiceClose(self.root_port);
@@ -524,11 +528,28 @@ fn main() {
 fn run() -> AppResult<()> {
     let mut args = env::args().skip(1);
     let Some(command) = args.next() else {
+        screens::use_guard();
         interactive_mode()?;
         return Ok(());
     };
 
+    if matches!(
+        command.as_str(),
+        "watch"
+            | "guard"
+            | "restore-internal"
+            | "enable-internal"
+            | "list"
+            | "disable-internal"
+            | "restore-display"
+            | "safe-reset"
+            | "reset-safe"
+            | "redetect-displays"
+    ) {
+        screens::use_guard();
+    }
     match command.as_str() {
+        "__screens" => screens::serve()?,
         "-h" | "--help" | "help" => print_usage(),
         "list" => list_displays()?,
         "snapshot" => snapshot(args.collect())?,
@@ -536,7 +557,7 @@ fn run() -> AppResult<()> {
         "enable-internal" => enable_internal(args.collect())?,
         "restore-internal" => restore_internal(args.collect())?,
         "restore-display" => restore_display(args.collect())?,
-        "redetect-displays" => redetect_displays(args.collect())?,
+        "redetect-displays" | "__redetect-recovery" => redetect_displays(args.collect())?,
         "safe-reset" | "reset-safe" => safe_reset(args.collect())?,
         "targets" => targets_command(args.collect())?,
         "guard" => guard(args.collect())?,
@@ -640,10 +661,10 @@ Notes:
   - Running without arguments opens interactive mode.
   - `displayed watch` without a target uses monitors saved in interactive mode.
   - `displayed guard` is restore-only; it never disables the internal display.
-  - `displayed install-guard` installs a one-shot launchd safety guard for crash/stuck recovery.
+  - `displayed install-guard` installs the Aqua recovery guard and its shared display connection.
   - Display IDs come from the contextual ID shown by `displayed list`.
   - SERIAL may be either `12345` or `s12345`.
-  - `--force` allows disabling even when only one enabled display is reported.
+  - `--force` cannot bypass the last-screen or physical-link checks.
 "
     );
 }
@@ -663,6 +684,9 @@ fn list_displays() -> AppResult<()> {
 }
 
 fn require_graphics_session() -> AppResult<()> {
+    if screens::client() {
+        return screens::require_session();
+    }
     // A PTY and a logged-in UID can both exist outside the Quartz session.
     // A GUI session with zero online screens must still be allowed to recover.
     let session = unsafe { CGSessionCopyCurrentDictionary() };
@@ -779,7 +803,7 @@ fn interactive_mode() -> AppResult<()> {
     let _terminal = TerminalGuard::enter()?;
     let (watch_rx, _display_events, event_status) =
         start_display_event_source(DEFAULT_INTERACTIVE_RECONCILE_INTERVAL_SECS);
-    let (power_rx, _power_events, power_status) = match start_power_event_source() {
+    let (power_rx, _power_events, power_status) = match start_power_event_source(false) {
         Ok((rx, registration)) => (rx, Some(registration), None),
         Err(error) => {
             let (_tx, rx) = mpsc::channel();
@@ -966,6 +990,7 @@ fn interactive_mode() -> AppResult<()> {
         while let Ok(event) = power_rx.try_recv() {
             should_refresh = true;
             match event {
+                PowerEvent::TransportChanged => continue, // Only the supervisor subscribes.
                 PowerEvent::SystemWillPowerOn => {
                     log_event("power: system-will-power-on — waiting for powered-on state");
                     status = "power event: system-will-power-on".to_string();
@@ -1345,10 +1370,7 @@ fn render_interactive(
             }
         }
         Some(_) => {
-            queue!(
-                out,
-                Print("No displays parsed from displayplacer output.\r\n")
-            )?;
+            queue!(out, Print("No online displays found.\r\n"))?;
         }
         None => {
             queue!(out, Print("Display state unavailable.\r\n"))?;
@@ -1600,7 +1622,7 @@ fn snapshot(args: Vec<String>) -> AppResult<()> {
             remember_internal(&parsed);
             body.push_str("## parsed displayplacer summary\n");
             if parsed.displays.is_empty() {
-                body.push_str("No displays parsed from displayplacer output.\n");
+                body.push_str("No online displays found.\n");
             } else {
                 for display in &parsed.displays {
                     body.push_str(&format!("- {}\n", display.brief()));
@@ -1766,7 +1788,11 @@ fn restore_internal_once(
     verbose: bool,
     attempts: u32,
 ) -> AppResult<()> {
-    redetect_for_recovery(mode, verbose)?;
+    if let Err(e) = redetect_for_recovery(mode, verbose) {
+        log_event(&format!(
+            "restore-internal: redetection failed, still enabling: {e}"
+        ));
+    }
     enable_internal_with_retry(display_id, attempts, mode, verbose)?;
 
     if displayplacer_fallback {
@@ -1826,7 +1852,9 @@ fn enable_internal_with_retry(
         return set_native_display_enabled(candidates[0], true, mode, verbose);
     }
 
-    require_graphics_session()?;
+    if !screens::client() {
+        require_graphics_session()?;
+    }
     let mut last_error: Option<String> = None;
     for attempt in 1..=attempts.max(1) {
         if attempt > 1 {
@@ -1852,7 +1880,7 @@ fn enable_internal_with_retry(
         ));
 
         for display_id in candidates {
-            let result = if explicit.is_some() {
+            let result = if explicit.is_some() && !screens::client() {
                 set_native_display_enabled(display_id, true, mode, verbose)
             } else {
                 native_recovery_call(
@@ -1895,7 +1923,21 @@ fn enable_internal_with_retry(
 // recovery worker makes just one native call; the parent owns the deadline and
 // the durable recovery intent, and checks the panel after a late completion.
 fn native_recovery_call(arguments: &[&str], timeout: Duration, verbose: bool) -> AppResult<()> {
+    if screens::client() {
+        match screens::recover(arguments, timeout) {
+            Ok(()) => return Ok(()),
+            Err(e) => log_event(&format!(
+                "emergency fallback: {} failed on screen worker: {e}",
+                arguments[0]
+            )),
+        }
+    }
     let executable = env::current_exe()?;
+    let arguments = if screens::client() && arguments == ["redetect-displays"] {
+        &["__redetect-recovery"][..]
+    } else {
+        arguments
+    };
     let output = run_command_with_timeout(
         executable.to_str().ok_or("invalid executable path")?,
         arguments,
@@ -2231,6 +2273,9 @@ fn guard(args: Vec<String>) -> AppResult<()> {
     }
 
     if reason == "launchd" && mode == ActionMode::Execute {
+        if screens::launched() {
+            return screens::supervise(verbose);
+        }
         return periodic_guard::run(verbose);
     }
     if mode == ActionMode::Execute {
@@ -2308,7 +2353,7 @@ impl SafetyCheck<'_> {
             let target = target_presence(layout.as_ref().ok(), targets, self.lost, display_active);
             if let Err(err) = &layout {
                 log_event(&format!(
-                    "safety: reason={} attempt={attempt} target={target:?} displayplacer list failed: {err}",
+                    "safety: reason={} attempt={attempt} target={target:?} display lookup failed: {err}",
                     self.reason
                 ));
             }
@@ -2323,13 +2368,12 @@ impl SafetyCheck<'_> {
                     remember_internal(parsed);
                 }
             }
-            // A saved row from displayplacer can outlive an unplug. Corroborate it
-            // against the current desktop's identities. A new one-shot launchd guard
-            // already has a fresh CoreGraphics view; a long-lived watcher needs a child.
+            // A saved row can outlive an unplug. The resident path must also
+            // corroborate that identity against the physical transport.
             // Saved configurations support the same monitor re-enumerating with a new
             // UUID and its original serial. Corroborate the UUID in this candidate
             // snapshot, not an older UUID persisted when it was first selected.
-            let candidates = if target == TargetPresence::Connected {
+            let candidates = if !screens::client() && target == TargetPresence::Connected {
                 layout.as_ref().ok().zip(targets).map(|(parsed, targets)| {
                     parsed
                         .displays
@@ -2382,7 +2426,8 @@ impl SafetyCheck<'_> {
                 GuardAction::Recheck => {
                     // The physical transport identifies the saved screen even if the desktop
                     // enumerator failed. An arbitrary online screen or a cache cannot veto rescue.
-                    if presence.0 == Some(true)
+                    if !screens::client()
+                        && presence.0 == Some(true)
                         && targets.is_some_and(periodic_guard::live_saved_link)
                     {
                         log_event(&format!(
@@ -2635,7 +2680,15 @@ fn perform_verified_internal_restore(
         return Ok(());
     }
 
-    let parsed = load_displayplacer_with_timeout(Duration::from_secs(2)).map_err(|error| {
+    // The worker may be wedged or have missed a change. Keep the independent
+    // last-resort path usable even when the socket cannot answer at all.
+    if screens::client() {
+        log_event("emergency fallback: native restore unverified, checking independent state");
+        if independent_builtin_active() {
+            return Ok(());
+        }
+    }
+    let parsed = independent_layout(Duration::from_secs(2)).map_err(|error| {
         format!(
             "could not verify internal restore after native result {}: {error}",
             native_error.as_deref().unwrap_or("ok")
@@ -2647,7 +2700,7 @@ fn perform_verified_internal_restore(
 
     let internal = parsed.displays.iter().find(|display| display.is_internal());
     let fallback_error = if let Some(id) = internal.and_then(Display::stable_id) {
-        set_displayplacer_enabled(id, true, mode, verbose)
+        independent_set(id, true, mode, verbose)
             .err()
             .map(|error| error.to_string())
     } else {
@@ -2657,7 +2710,9 @@ fn perform_verified_internal_restore(
     if mode == ActionMode::DryRun {
         return Ok(());
     }
-    if wait_for_builtin_active(INTERNAL_RESTORE_VERIFY_TIMEOUT) {
+    if wait_for_builtin_active(INTERNAL_RESTORE_VERIFY_TIMEOUT)
+        || (screens::client() && independent_builtin_active())
+    {
         return Ok(());
     }
 
@@ -2750,7 +2805,9 @@ fn read_wake_reason_contains_lid(verbose: bool) -> bool {
     }
 }
 
-fn start_power_event_source() -> AppResult<(Receiver<PowerEvent>, PowerEventRegistration)> {
+fn start_power_event_source(
+    watch_links: bool,
+) -> AppResult<(Receiver<PowerEvent>, PowerEventRegistration)> {
     let (tx, rx) = mpsc::channel();
     let queue =
         unsafe { dispatch_queue_create(c"com.stargt.displayed.power".as_ptr(), std::ptr::null()) };
@@ -2759,6 +2816,7 @@ fn start_power_event_source() -> AppResult<(Receiver<PowerEvent>, PowerEventRegi
     }
     let mut registration = PowerEventRegistration {
         sender: Box::into_raw(Box::new(tx)),
+        links: Vec::new(),
         notification_port: std::ptr::null_mut(),
         notifier: 0,
         root_port: 0,
@@ -2776,6 +2834,9 @@ fn start_power_event_source() -> AppResult<(Receiver<PowerEvent>, PowerEventRegi
         return Err("IORegisterForSystemPower failed".into());
     }
     POWER_ROOT_PORT.store(registration.root_port, Ordering::SeqCst);
+    if watch_links && let Err(e) = physical_link::subscribe(&mut registration) {
+        log_event(&format!("guard: {e}, keeping periodic recovery"));
+    }
     unsafe {
         IONotificationPortSetDispatchQueue(registration.notification_port, queue);
     }
@@ -2919,6 +2980,9 @@ fn uninstall_guard(args: Vec<String>) -> AppResult<()> {
 
     if unload {
         unload_launch_agent(GUARD_LABEL, mode)?;
+        if mode == ActionMode::Execute {
+            screens::remove_inactive_socket()?;
+        }
     }
 
     if mode == ActionMode::DryRun {
@@ -3056,14 +3120,14 @@ fn log_event(message: &str) {
 fn load_launch_agent(label: &str, plist: &std::path::Path, mode: ActionMode) -> AppResult<()> {
     if mode == ActionMode::DryRun {
         println!("dry-run: launchctl bootstrap gui/<uid> {}", plist.display());
-        println!("dry-run: launchctl kickstart -k gui/<uid>/{label}");
         return Ok(());
     }
 
     unload_launch_agent(label, mode)?;
     let domain = launchd_gui_domain()?;
     run_launchctl(&["bootstrap", &domain, &plist.to_string_lossy()])?;
-    run_launchctl(&["kickstart", "-k", &format!("{domain}/{label}")])?;
+    // RunAtLoad starts the resident worker. A forced kickstart here would
+    // immediately retire its newly opened WindowServer connection.
     println!("loaded {domain}/{label}");
     Ok(())
 }
@@ -3361,6 +3425,9 @@ fn load_displayplacer_for_auto_watch(
 }
 
 fn display_is_builtin(display: CGDirectDisplayID) -> bool {
+    if screens::client() {
+        return current_builtin_display_id() == Some(display);
+    }
     unsafe { CGDisplayIsBuiltin(display) != 0 }
 }
 
@@ -3379,6 +3446,19 @@ fn query_online_display_ids() -> AppResult<Vec<CGDirectDisplayID>> {
 }
 
 fn online_display_activity() -> Vec<(CGDirectDisplayID, bool)> {
+    if screens::client() {
+        let mut ids = screens::layout()
+            .map(|layout| {
+                layout
+                    .displays
+                    .iter()
+                    .filter_map(|d| Some((d.contextual_display_id()?, d.is_enabled())))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        ids.sort_unstable();
+        return ids;
+    }
     let mut ids = online_display_ids();
     ids.sort_unstable();
     ids.into_iter()
@@ -3396,6 +3476,9 @@ fn online_display_activity() -> Vec<(CGDirectDisplayID, bool)> {
 // contextual id can address the wrong display or none at all, which makes the native
 // enable a silent no-op and leaves the panel dark. The live id is authoritative.
 fn current_builtin_display_id() -> Option<CGDirectDisplayID> {
+    if screens::client() {
+        return screens::builtin(false).ok().flatten();
+    }
     online_display_ids()
         .into_iter()
         .find(|&id| display_is_builtin(id))
@@ -3419,6 +3502,9 @@ fn probe_display_active(display_id: CGDirectDisplayID) -> AppResult<bool> {
 // probe binds identity and activity to the very same ID in one fresh process.
 // A guard without a layout may look up the stable identity among all online IDs.
 fn current_target_active(id: Option<CGDirectDisplayID>, target: &MonitorTarget) -> AppResult<bool> {
+    if screens::client() {
+        return screens::active(id, Some(target));
+    }
     Ok(query_online_display_ids()?.into_iter().any(|current| {
         id.is_none_or(|wanted| wanted == current)
             && !display_is_builtin(current)
@@ -3428,6 +3514,9 @@ fn current_target_active(id: Option<CGDirectDisplayID>, target: &MonitorTarget) 
 }
 
 fn probe_active(id: Option<CGDirectDisplayID>, target: Option<&MonitorTarget>) -> AppResult<bool> {
+    if screens::client() {
+        return screens::active(id, target);
+    }
     let executable = env::current_exe()?;
     let probe = executable.to_str().ok_or("invalid display probe path")?;
     let id = id.map_or_else(|| "any".into(), |id| id.to_string());
@@ -3448,22 +3537,22 @@ fn display_active(display_id: CGDirectDisplayID) -> bool {
     probe_display_active(display_id).unwrap_or(false)
 }
 
-// The per-process CoreGraphics display snapshot resynchronizes only when a
-// reconfiguration callback is delivered. An unplug during closed-lid sleep loses that
-// callback, after which a long-lived process (TUI/watcher) keeps reporting the built-in
-// as online+active while it is gone from the real online list — a false positive that
-// vetoed every restore, including the will-sleep one (incident of 2026-07-14). So the
-// answer must come from a freshly spawned probe, whose snapshot is authoritative.
-//
-// When the probe cannot run at all (current_exe unknown, spawn failure, or the 2s timeout)
-// we must NOT fall back to this process's own snapshot: this function is also called from
-// the long-lived watcher on wake (run_internal_guard_once), where that snapshot is exactly
-// the stale one above, and a stale "active" would suppress a needed restore and strand the
-// user on a black screen. So a probe that cannot confirm the built-in is lit reports it as
-// dark (false) — the fail-toward-restore direction (I1/I5). The cost is at most one extra
-// idempotent restore attempt; the restore path is a no-op when the panel is truly already
-// lit. STABILITY > CORRECTNESS.
+// A missed sleep-time unplug left the old TUI's positive panel state stale
+// on 2026-07-14. The worker rejects pre-wake observations. Never fall back to
+// a watcher's own cached state if verification fails.
 fn builtin_display_active() -> bool {
+    if screens::client() {
+        match screens::builtin(true) {
+            Ok(id) => return id.is_some(),
+            Err(e) => log_event(&format!(
+                "emergency fallback: panel status unavailable: {e}"
+            )),
+        }
+    }
+    independent_builtin_active()
+}
+
+fn independent_builtin_active() -> bool {
     let probe = env::current_exe()
         .ok()
         .and_then(|exe| exe.to_str().map(String::from));
@@ -3528,20 +3617,40 @@ fn current_guard_presence(
     targets: Option<&[MonitorTarget]>,
     lost: &[CGDirectDisplayID],
 ) -> AppResult<(bool, bool, TargetPresence)> {
+    if screens::client() {
+        return screens::presence(targets, lost);
+    }
+    let screens = query_online_display_ids()?.into_iter().map(|id| {
+        let mut display = current_external_identity(id);
+        if display_is_builtin(id) {
+            display.display_type = Some("built in".into());
+        }
+        (display, display_active_in_process(id))
+    });
+    Ok(classify_guard_presence(targets, lost, screens))
+}
+
+fn classify_guard_presence(
+    targets: Option<&[MonitorTarget]>,
+    lost: &[u32],
+    screens: impl Iterator<Item = (Display, bool)>,
+) -> (bool, bool, TargetPresence) {
     let mut builtin = false;
     let mut external = false;
     let mut matched = false;
     let mut unknown = targets.is_none();
-    for id in query_online_display_ids()? {
-        if display_is_builtin(id) {
+    for (display, active) in screens {
+        let Some(id) = display.contextual_display_id() else {
+            continue;
+        };
+        if display.is_internal() {
             builtin = true;
             continue;
         }
         external = true;
-        if lost.contains(&id) || (!lost.is_empty() && !display_active_in_process(id)) {
+        if lost.contains(&id) || (!lost.is_empty() && !active) {
             continue;
         }
-        let display = current_external_identity(id);
         if !display.has_stable_identity() {
             unknown = true;
         }
@@ -3566,13 +3675,16 @@ fn current_guard_presence(
     } else {
         TargetPresence::Absent
     };
-    Ok((external, builtin, saved))
+    (external, builtin, saved)
 }
 
 fn fresh_guard_presence(
     targets: &[MonitorTarget],
     lost: &[CGDirectDisplayID],
 ) -> AppResult<(bool, bool, TargetPresence)> {
+    if screens::client() {
+        return screens::presence(Some(targets), lost);
+    }
     let executable = env::current_exe()?;
     let lost = lost
         .iter()
@@ -3634,6 +3746,9 @@ fn classify_online_presence() -> AppResult<(bool, bool)> {
 // Preserve a failed or malformed probe as unknown so recovery can distinguish it from a
 // verified absence of every online screen.
 fn display_presence() -> AppResult<(bool, bool)> {
+    if screens::client() {
+        return screens::presence(None, &[]).map(|(external, builtin, _)| (external, builtin));
+    }
     let probe = env::current_exe()?;
     let output = run_command_with_timeout(
         probe.to_str().ok_or("invalid probe executable path")?,
@@ -4012,7 +4127,15 @@ fn start_display_event_source(
     Option<String>,
 ) {
     let (tx, rx) = mpsc::channel();
-    let registration = register_display_reconfiguration_callback(tx.clone());
+    let registration = if screens::client() {
+        screens::subscribe(tx.clone());
+        DisplayEventRegistration {
+            sender: std::ptr::null_mut(),
+            registered: false,
+        }
+    } else {
+        register_display_reconfiguration_callback(tx.clone())
+    };
 
     thread::spawn(move || {
         loop {
@@ -4023,7 +4146,7 @@ fn start_display_event_source(
         }
     });
 
-    let status = if registration.registered {
+    let status = if registration.registered || screens::client() {
         None
     } else {
         Some(
@@ -4059,6 +4182,9 @@ unsafe extern "C" fn display_reconfiguration_callback(
     }
 
     DISPLAY_GENERATION.fetch_add(1, Ordering::AcqRel);
+    if flags & 1 == 0 {
+        screens::note_view();
+    }
     automatic_off::observe_change(display, flags);
     let sender = unsafe { &*(user_info as *const mpsc::Sender<WatchEvent>) };
     let _ = sender.send(WatchEvent::DisplayChanged(DisplayChange { display, flags }));
@@ -4130,10 +4256,11 @@ fn disable_internal_from_snapshot(
         .iter()
         .filter(|display| display.is_enabled())
         .count();
-    if enabled_count <= 1 && !force {
-        return Err(
-            "refusing to disable the only enabled display; pass --force to override".into(),
-        );
+    if enabled_count <= 1 {
+        return Err("refusing to disable the only enabled display".into());
+    }
+    if force && verbose {
+        println!("last-screen protection remains active");
     }
 
     let Some(id) = internal.stable_id() else {
@@ -4153,6 +4280,22 @@ fn set_displayplacer_enabled(
     mode: ActionMode,
     verbose: bool,
 ) -> AppResult<String> {
+    if screens::client() && mode == ActionMode::Execute {
+        if let Err(error) = screens::set_selected(id, enabled) {
+            if !enabled {
+                return Err(error);
+            }
+            log_event(&format!(
+                "emergency fallback: could not enable selected display: {error}"
+            ));
+        } else {
+            return Ok(String::new());
+        }
+    }
+    independent_set(id, enabled, mode, verbose)
+}
+
+fn independent_set(id: &str, enabled: bool, mode: ActionMode, verbose: bool) -> AppResult<String> {
     let argument = format!("id:{id} enabled:{enabled}");
     if mode == ActionMode::DryRun {
         let message = format!("dry-run: displayplacer \"{argument}\"");
@@ -4162,7 +4305,9 @@ fn set_displayplacer_enabled(
         return Ok(message);
     }
 
-    require_graphics_session()?;
+    if !screens::client() || !enabled {
+        require_graphics_session()?;
+    }
     if verbose {
         println!("running: displayplacer \"{argument}\"");
     }
@@ -4201,6 +4346,9 @@ fn detect_displays(mode: ActionMode, verbose: bool) -> AppResult<()> {
         return Ok(());
     }
 
+    if screens::client() {
+        return redetect_for_recovery(mode, verbose);
+    }
     require_graphics_session()?;
     if verbose {
         println!("running: SLSDetectDisplays()");
@@ -4251,6 +4399,9 @@ fn set_native_display_enabled(
         return Ok(());
     }
 
+    if screens::client() && enabled {
+        return screens::enable(display_id);
+    }
     require_graphics_session()?;
     if verbose {
         println!("running: CGSConfigureDisplayEnabled(display_id:{display_id}, enabled:{enabled})");
@@ -4280,7 +4431,7 @@ fn set_native_display_enabled(
         return Err(format!("CGSConfigureDisplayEnabled failed: {configure}").into());
     }
 
-    let complete = unsafe { CGCompleteDisplayConfiguration(config, K_CG_CONFIGURE_PERMANENTLY) };
+    let complete = unsafe { CGCompleteDisplayConfiguration(config, K_CG_CONFIGURE_FOR_SESSION) };
     if complete != 0 {
         log_event(&format!(
             "cgs-configure: {source} display_id={display_id} enabled={enabled} complete_err={complete}"
@@ -4789,6 +4940,9 @@ fn resume_pending_internal_recovery(
     if !is_pending() {
         return Ok(None);
     }
+    if screens::in_standby() {
+        return Ok(Some(AutoWatchAction::None));
+    }
     let _lock = recovery_mutation_lock(mode, reason);
     if !is_pending() {
         return Ok(None);
@@ -4930,6 +5084,13 @@ fn load_displayplacer() -> AppResult<ParsedDisplayplacer> {
 }
 
 fn load_displayplacer_with_timeout(timeout: Duration) -> AppResult<ParsedDisplayplacer> {
+    if screens::client() {
+        return screens::layout();
+    }
+    independent_layout(timeout)
+}
+
+fn independent_layout(timeout: Duration) -> AppResult<ParsedDisplayplacer> {
     let output = run_command_with_timeout("displayplacer", &["list"], timeout)?;
     parse_displayplacer_output(output)
 }
@@ -4964,6 +5125,18 @@ fn run_command_with_timeout(
         .stdout(Stdio::from(OwnedFd::from(child_stdout)))
         .stderr(Stdio::from(OwnedFd::from(child_stderr)))
         .spawn()?;
+    // Record exceptions to connection reuse without logging monitor IDs or
+    // writing a heartbeat on ordinary checks.
+    if program == "displayplacer" || arguments.first().is_some_and(|arg| arg.starts_with("__")) {
+        let operation = if program != "displayplacer" {
+            arguments[0]
+        } else if arguments == ["list"] {
+            "displayplacer-list"
+        } else {
+            "displayplacer-set"
+        };
+        log_event(&format!("display-client: {operation} pid={}", child.id()));
+    }
     let started = Instant::now();
     let result = (|| {
         let mut out = Vec::new();
@@ -5101,7 +5274,7 @@ fn parse_displayplacer(raw: &str) -> ParsedDisplayplacer {
 
 fn print_parsed_displays(parsed: &ParsedDisplayplacer) {
     if parsed.displays.is_empty() {
-        println!("No displays parsed from displayplacer output.");
+        println!("No online displays found.");
         return;
     }
 
@@ -5256,7 +5429,8 @@ mod tests {
             static mach_task_self_: u32;
             fn mach_port_type(task: u32, name: u32, kind: *mut u32) -> i32;
         }
-        let (_, registration) = start_power_event_source().expect("subscribe to power events");
+        let (_, registration) = start_power_event_source(true).expect("subscribe to power events");
+        assert_eq!(registration.links.len(), 2);
         let root = registration.root_port;
         let mut kind = 0;
         assert_eq!(

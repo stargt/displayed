@@ -8,6 +8,14 @@ type CFRef = *const c_void;
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
     fn IOServiceMatching(name: *const c_char) -> CFRef;
+    fn IOServiceAddMatchingNotification(
+        port: super::IoNotificationPortRef,
+        kind: *const c_char,
+        matching: CFRef,
+        callback: unsafe extern "C" fn(*mut c_void, u32),
+        context: *mut c_void,
+        iter: *mut u32,
+    ) -> i32;
     fn IOServiceGetMatchingServices(port: u32, matching: CFRef, iter: *mut u32) -> i32;
     fn IOIteratorNext(iter: u32) -> u32;
     fn IOIteratorIsValid(iter: u32) -> u32;
@@ -35,7 +43,54 @@ unsafe extern "C" {
     static kCFBooleanTrue: CFRef;
 }
 
-struct IoObject(u32);
+pub(super) struct IoObject(u32);
+
+// IOKit arms (and re-arms) a matching notification only after the iterator
+// has been drained. Release each service immediately, including at startup.
+fn drain(iter: u32) -> bool {
+    let mut found = false;
+    loop {
+        let entry = unsafe { IOIteratorNext(iter) };
+        if entry == 0 {
+            return found;
+        }
+        drop(IoObject(entry));
+        found = true;
+    }
+}
+
+unsafe extern "C" fn link_changed(context: *mut c_void, iter: u32) {
+    if drain(iter) {
+        // The power registration owns this sender until its queue is drained.
+        let sender = unsafe { &*context.cast::<super::mpsc::Sender<super::PowerEvent>>() };
+        let _ = sender.send(super::PowerEvent::TransportChanged);
+    }
+}
+
+pub(super) fn subscribe(registration: &mut super::PowerEventRegistration) -> super::AppResult<()> {
+    for kind in [c"IOServiceTerminate", c"IOServicePublish"] {
+        let matching = unsafe { IOServiceMatching(c"IOPortTransportStateDisplayPort".as_ptr()) };
+        let mut iter = 0;
+        if matching.is_null()
+            || unsafe {
+                IOServiceAddMatchingNotification(
+                    registration.notification_port,
+                    kind.as_ptr(),
+                    matching,
+                    link_changed,
+                    registration.sender.cast(),
+                    &mut iter,
+                )
+            } != 0
+            || iter == 0
+        {
+            return Err("could not subscribe to DisplayPort changes".into());
+        }
+        registration.links.push(IoObject(iter));
+        drain(iter);
+    }
+    Ok(())
+}
 
 impl IoObject {
     fn properties(&self) -> Option<Value> {
