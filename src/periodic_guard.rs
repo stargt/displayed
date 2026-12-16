@@ -100,7 +100,7 @@ impl Wake {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Link {
-    entry: u64,
+    pub(super) entry: u64,
     serial: String,
     tunnel_uuid: Option<String>,
 }
@@ -469,7 +469,7 @@ fn recover_disappeared_port(
 
 pub(super) fn run(verbose: bool) -> AppResult<()> {
     let mode = ActionMode::Execute;
-    if super::resume_pending_internal_recovery("launchd", mode, verbose)?.is_some() {
+    if super::handled_prior_restore("launchd", mode, verbose)? {
         return Ok(());
     }
     let previous = read_support_file(OBSERVED_WAKE).ok().flatten();

@@ -494,55 +494,70 @@ fn commit_off(generation: u32, id: u32, issued: u64) -> AppResult<()> {
     result
 }
 
+fn refresh_blocked() -> AppResult<bool> {
+    Ok(pending_internal_recovery()?
+        || pending_wake_restore()?.is_some()
+        || read_clamshell_state(false) != ClamshellState::Open
+        || locked())
+}
+
 // A hardware ADD can be missing from the worker's CG view even after
-// SLSDetectDisplays. A single enable of an already-active built-in flushes the
-// stale configuration on this Mac. Only the newly enumerated, independently
-// trained external can subsequently authorize off, via the normal watcher.
-fn reconcile_add(serial: u32) -> AppResult<()> {
+// SLSDetectDisplays. Request one refresh of the already active panel. Only
+// the normal watcher can subsequently authorize off, after verification.
+fn reconcile_add(serial: u32, entry: u64) -> AppResult<&'static str> {
     let targets =
         safety_targets("physical-add", ActionMode::Execute).ok_or("targets unavailable")?;
     let Some(target) = targets
         .iter()
         .find(|t| hardware_serial(t.serial_id.as_deref()) == Some(serial))
     else {
-        return Ok(());
+        return Ok("done\n");
     };
+    let _writer = match try_lock_display_mutation() {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok("defer\n"),
+        Err(e) => return Err(e.into()),
+    };
+    if refresh_blocked()? {
+        return Ok("defer\n");
+    }
     if current_target_active(None, target)? {
-        return Ok(());
+        return Ok("done\n");
     }
     let Some(panel) = current_builtin_display_id().filter(|id| display_active_in_process(*id))
     else {
-        return Ok(());
+        return Ok("defer\n");
     };
     let link = || periodic_guard::read_link(std::slice::from_ref(target));
-    let Some(before) = link() else {
-        return Ok(());
+    let Some(before) = link().filter(|p| p.entry == entry) else {
+        return Ok("defer\n");
     };
-    let _writer = try_lock_display_mutation()?;
     if pending_internal_recovery()?
         || pending_wake_restore()?.is_some()
-        || read_clamshell_state(false) != ClamshellState::Open
-        || locked()
         || link().as_ref() != Some(&before)
         || current_target_active(None, target)?
     {
-        return Ok(());
+        return Ok("defer\n");
     }
     // No probe subprocess and no retry on a timer. A stale transaction can
     // return an error while delivering the missing notifications.
     let result = set_native_display_enabled(panel, true, ActionMode::Execute, false);
-    if current_target_active(None, target)? && link().as_ref() == Some(&before) {
+    if current_target_active(None, target).unwrap_or(false) && link().as_ref() == Some(&before) {
         log_event("physical-add: refreshed a stale desktop after link training");
-        return Ok(());
+        return Ok("done\n");
     }
-    result?;
-    Err("physical-add: target still absent, keeping built-in on".into())
+    log_event(&format!(
+        "physical-add: target still missing after refresh ({result:?}), waiting for notification"
+    ));
+    Ok("verify\n")
 }
 
 fn handle(message: &str) -> AppResult<String> {
     match message.split_whitespace().collect::<Vec<_>>().as_slice() {
         ["ready"] => (),
-        ["physical-add", serial] => reconcile_add(serial.parse()?)?,
+        ["physical-add", serial, entry] => {
+            return Ok(reconcile_add(serial.parse()?, entry.parse()?)?.into());
+        }
         ["layout"] => return native_layout(),
         ["detect"] => detect_displays(ActionMode::Execute, false)?,
         ["enable", id] => {
@@ -778,17 +793,91 @@ pub(super) fn supervise(verbose: bool) -> AppResult<()> {
     periodic_guard::run(verbose)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AddPhase {
+    Refresh,
+    Verify(Instant),
+}
+
+struct LinkChanges {
+    observed: Vec<physical_link::ActivityHint>,
+    pending: BTreeMap<physical_link::ActivityHint, AddPhase>,
+}
+
+impl LinkChanges {
+    // A deferred addition must still count as present for loss detection.
+    // Never carry its work across a different registry entry or an unplug.
+    fn observe(
+        &mut self,
+        current: Vec<physical_link::ActivityHint>,
+        saved: impl Fn(u32) -> bool,
+    ) -> bool {
+        self.pending
+            .retain(|p, _| current.contains(p) && saved(p.serial));
+        for p in &current {
+            if p.trained && saved(p.serial) && !self.observed.contains(p) {
+                self.pending.insert(*p, AddPhase::Refresh);
+            }
+        }
+        let lost = self
+            .observed
+            .iter()
+            .any(|p| saved(p.serial) && !current.iter().any(|q| q.serial == p.serial));
+        self.observed = current;
+        lost
+    }
+}
+
+// A refresh can fail to deliver any notification at all. Retire only the
+// stale reader, under the writer lock, after checking the same live link.
+// The replacement starts with the current links as its baseline, so this
+// attachment cannot cause a restart loop. No off request is issued here.
+fn verify_refresh(
+    added: physical_link::ActivityHint,
+    child: &mut std::process::Child,
+) -> AppResult<bool> {
+    let _writer = match try_lock_display_mutation() {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if refresh_blocked()? {
+        return Ok(false);
+    }
+    let (_, rows) = rows()?;
+    if rows.iter().any(|r| {
+        !r.display.is_internal()
+            && hardware_serial(r.display.serial_id.as_deref()) == Some(added.serial)
+    }) {
+        return Ok(true);
+    }
+    if !rows
+        .iter()
+        .any(|r| r.display.is_internal() && r.active && !r.asleep)
+        || !physical_link::activity_hint().is_some_and(|ports| ports.contains(&added))
+        || pending_wake_restore()?.is_some()
+        || pending_internal_recovery()?
+    {
+        return Ok(false);
+    }
+    log_event("physical-add: trained target still missing, replacing stale screen worker");
+    child.kill()?;
+    child.wait()?;
+    Ok(true)
+}
+
 fn check_link_change(
-    previous: &mut Vec<physical_link::ActivityHint>,
+    links: &mut LinkChanges,
+    child: &mut std::process::Child,
+    checks: &mut std::collections::VecDeque<Instant>,
     verbose: bool,
 ) -> AppResult<()> {
     let Some(current) = physical_link::activity_hint() else {
         return Ok(());
     };
-    if current == *previous {
+    if current == links.observed && links.pending.is_empty() {
         return Ok(());
     }
-    let old = std::mem::replace(previous, current);
     let Some(targets) = safety_targets("physical-change", ActionMode::Execute) else {
         return Ok(());
     };
@@ -797,22 +886,43 @@ fn check_link_change(
             .iter()
             .any(|t| hardware_serial(t.serial_id.as_deref()) == Some(serial))
     };
-    if old
-        .iter()
-        .any(|p| saved(p.serial) && !previous.iter().any(|q| q.serial == p.serial))
-    {
+    if links.observe(current, saved) {
         // Do not wait 30 seconds for the full guard when CG missed REMOVE.
         // The normal rescue decision still checks the lid and other outputs.
         run_internal_guard_once("physical-loss", ActionMode::Execute, verbose)?;
     }
-    for added in previous
-        .iter()
-        .filter(|p| p.trained && saved(p.serial) && !old.contains(p))
-    {
-        request(
-            &format!("physical-add {}", added.serial),
-            Duration::from_secs(12),
-        )?;
+    for (added, phase) in links.pending.clone() {
+        match phase {
+            AddPhase::Refresh => {
+                let reply = request(
+                    &format!("physical-add {} {}", added.serial, added.entry),
+                    Duration::from_secs(12),
+                );
+                match reply.as_deref() {
+                    Ok("defer\n") => continue,
+                    Ok("done\n") => {
+                        links.pending.remove(&added);
+                        continue;
+                    }
+                    Ok("verify\n") => {}
+                    other => log_event(&format!("physical-add: uncertain refresh: {other:?}")),
+                }
+                // A timed out request may have committed. Only check its
+                // result, never replay the native transaction on a timer.
+                let at = Instant::now() + Duration::from_secs(2);
+                links.pending.insert(added, AddPhase::Verify(at));
+                checks.insert(checks.partition_point(|&t| t < at), at);
+            }
+            AddPhase::Verify(at) => {
+                if Instant::now() < at || !verify_refresh(added, child)? {
+                    continue;
+                }
+                if child.try_wait()?.is_some() {
+                    break;
+                }
+                links.pending.remove(&added);
+            }
+        }
     }
     Ok(())
 }
@@ -849,7 +959,10 @@ fn supervise_worker(verbose: bool) -> AppResult<()> {
             child.id(),
             interval.as_secs()
         ));
-        let mut links = physical_link::activity_hint().unwrap_or_default();
+        let mut links = LinkChanges {
+            observed: physical_link::activity_hint().unwrap_or_default(),
+            pending: BTreeMap::new(),
+        };
         let mut checks = std::collections::VecDeque::<Instant>::new();
         let mut ready = false;
         loop {
@@ -863,8 +976,11 @@ fn supervise_worker(verbose: bool) -> AppResult<()> {
             if let Err(e) = periodic_guard::run(verbose) {
                 log_event(&format!("guard: periodic recovery failed: {e}"));
             }
+            if child.try_wait()?.is_some() {
+                break;
+            }
             // Also notice a missed notification at the existing guard tick.
-            if let Err(e) = check_link_change(&mut links, verbose) {
+            if let Err(e) = check_link_change(&mut links, &mut child, &mut checks, verbose) {
                 log_event(&format!("guard: physical change: {e}"));
             }
             while started.elapsed() < interval {
@@ -874,7 +990,8 @@ fn supervise_worker(verbose: bool) -> AppResult<()> {
                 let now = Instant::now();
                 if checks.front().is_some_and(|&when| when <= now) {
                     checks.retain(|&when| when > now);
-                    if let Err(e) = check_link_change(&mut links, verbose) {
+                    if let Err(e) = check_link_change(&mut links, &mut child, &mut checks, verbose)
+                    {
                         log_event(&format!("guard: physical change: {e}"));
                     }
                     continue;
@@ -924,6 +1041,63 @@ mod tests {
 
     const PANEL: &str = "1 true true false true false 1512x982 panel s300";
     const EXTERNAL: &str = "5 false true false false false 2560x1440 abc s42";
+    const LINK: physical_link::ActivityHint = physical_link::ActivityHint {
+        entry: 1,
+        serial: 42,
+        trained: true,
+    };
+
+    #[test]
+    fn a_deferred_add_survives_unchanged_scans_but_a_completed_add_does_not_repeat() {
+        let mut links = LinkChanges {
+            observed: vec![],
+            pending: BTreeMap::new(),
+        };
+        let saved = |serial| serial == 42;
+        for _ in 0..8 {
+            assert!(!links.observe(vec![LINK], saved));
+            assert_eq!(links.pending.get(&LINK), Some(&AddPhase::Refresh));
+        }
+        let verify = AddPhase::Verify(Instant::now());
+        links.pending.insert(LINK, verify);
+        assert!(!links.observe(vec![LINK], saved));
+        assert_eq!(links.pending.get(&LINK), Some(&verify));
+        links.pending.remove(&LINK);
+        assert!(!links.observe(vec![LINK], saved));
+        assert!(links.pending.is_empty());
+    }
+
+    #[test]
+    fn unplug_cancels_the_deferred_refresh_or_verification_and_still_reports_loss() {
+        for phase in [AddPhase::Refresh, AddPhase::Verify(Instant::now())] {
+            let mut links = LinkChanges {
+                observed: vec![LINK],
+                pending: BTreeMap::from([(LINK, phase)]),
+            };
+            assert!(links.observe(vec![], |_| true));
+            assert!(links.pending.is_empty());
+            assert!(!links.observe(vec![], |_| true));
+        }
+    }
+
+    #[test]
+    fn retraining_retires_the_previous_check_and_requires_a_saved_trained_link() {
+        let mut links = LinkChanges {
+            observed: vec![LINK],
+            pending: BTreeMap::from([(LINK, AddPhase::Verify(Instant::now()))]),
+        };
+        let new = physical_link::ActivityHint { entry: 2, ..LINK };
+        let idle = physical_link::ActivityHint {
+            trained: false,
+            ..new
+        };
+        assert!(!links.observe(vec![idle], |_| true));
+        assert!(links.pending.is_empty());
+        assert!(!links.observe(vec![new], |_| true));
+        assert_eq!(links.pending, BTreeMap::from([(new, AddPhase::Refresh)]));
+        assert!(!links.observe(vec![new], |_| false));
+        assert!(links.pending.is_empty());
+    }
 
     #[test]
     fn physical_checks_end_after_one_short_settling_window() {

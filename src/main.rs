@@ -1834,6 +1834,18 @@ fn internal_restore_candidates(
     candidates
 }
 
+// A cable can disappear just before the lid closes, while a native enable
+// is still in flight. Stop retries and leave the durable intent for wake.
+// An unknown lid state must not prevent emergency recovery.
+fn check_recovery_lid() -> AppResult<()> {
+    if pending_internal_recovery().unwrap_or(false)
+        && read_clamshell_state(false) == ClamshellState::Closed
+    {
+        return Err("lid closed during internal recovery, deferring until wake".into());
+    }
+    Ok(())
+}
+
 // Natively enable the built-in panel and verify it actually came up, retrying across
 // the wake window. Two failure modes make one shot unreliable: ids are reassigned
 // across deep sleep (a stale id errors with 1001, or worse succeeds as a silent no-op),
@@ -1859,6 +1871,7 @@ fn enable_internal_with_retry(
     for attempt in 1..=attempts.max(1) {
         if attempt > 1 {
             thread::sleep(INTERNAL_RESTORE_RETRY_DELAY);
+            check_recovery_lid()?;
             let _ = redetect_for_recovery(mode, false);
         }
 
@@ -1880,6 +1893,7 @@ fn enable_internal_with_retry(
         ));
 
         for display_id in candidates {
+            check_recovery_lid()?;
             let result = if explicit.is_some() && !screens::client() {
                 set_native_display_enabled(display_id, true, mode, verbose)
             } else {
@@ -1926,10 +1940,13 @@ fn native_recovery_call(arguments: &[&str], timeout: Duration, verbose: bool) ->
     if screens::client() {
         match screens::recover(arguments, timeout) {
             Ok(()) => return Ok(()),
-            Err(e) => log_event(&format!(
-                "emergency fallback: {} failed on screen worker: {e}",
-                arguments[0]
-            )),
+            Err(e) => {
+                check_recovery_lid()?;
+                log_event(&format!(
+                    "emergency fallback: {} failed on screen worker: {e}",
+                    arguments[0]
+                ));
+            }
         }
     }
     let executable = env::current_exe()?;
@@ -2281,7 +2298,7 @@ fn guard(args: Vec<String>) -> AppResult<()> {
     if mode == ActionMode::Execute {
         require_graphics_session()?;
     }
-    if resume_pending_internal_recovery(&reason, mode, verbose)?.is_some() {
+    if handled_prior_restore(&reason, mode, verbose)? {
         return Ok(());
     }
     if pending_wake_restore()?.is_some() {
@@ -2526,8 +2543,17 @@ fn recovery_mutation_lock(mode: ActionMode, reason: &str) -> Option<fs::File> {
     }
 }
 
+// Unplugging just before sleep can leave both recovery requests armed.
+// Once the panel is verified, process the wake in this same pass.
+fn handled_prior_restore(reason: &str, mode: ActionMode, verbose: bool) -> AppResult<bool> {
+    Ok(
+        resume_pending_internal_recovery(reason, mode, verbose)?.is_some()
+            && (pending_internal_recovery()? || pending_wake_restore()?.is_none()),
+    )
+}
+
 fn run_wake_recovery_once(reason: &str, mode: ActionMode, verbose: bool) -> AppResult<()> {
-    if resume_pending_internal_recovery(reason, mode, verbose)?.is_some() {
+    if handled_prior_restore(reason, mode, verbose)? {
         return Ok(());
     }
     let _lock = recovery_mutation_lock(mode, reason);
@@ -2682,6 +2708,7 @@ fn perform_verified_internal_restore(
 
     // The worker may be wedged or have missed a change. Keep the independent
     // last-resort path usable even when the socket cannot answer at all.
+    check_recovery_lid()?;
     if screens::client() {
         log_event("emergency fallback: native restore unverified, checking independent state");
         if independent_builtin_active() {

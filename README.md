@@ -171,14 +171,17 @@ or an unacknowledged wake still requires recovery checks.
 
 The guard also listens for IOKit DisplayPort publication and termination.
 A notification triggers an immediate link check and up to five more over
-7.5 seconds while the serial and transport properties settle. These checks
-stop when the window ends. The normal 30-second guard also catches missed
-changes. Only a change in the physical state can trigger the extra recovery
-path. If CoreGraphics still lists only the active internal panel after the
-saved external link trains, the worker may request that the internal panel
-stay on once to refresh its view. Even if that request returns an error,
-the watcher must independently verify the live external screen and its
-physical link before turning the panel off.
+7.5 seconds while the serial and transport properties settle. The normal
+30-second guard also catches missed changes. If a saved monitor connects
+during wake recovery or while the desktop is locked, the guard keeps that
+connection pending for the next check. Unplugging cancels the pending check.
+
+If CoreGraphics misses the new screen, the worker can request that the
+active internal panel stay on once to refresh its view. If the screen
+still fails to appear, the guard waits two seconds for a late notification.
+It replaces the worker only if the same trained link is still present,
+the internal panel is active and recovery is clear. The watcher must verify
+the active external screen and its physical link before turning the panel off.
 
 A missed unplug during sleep can leave CoreGraphics reporting a screen that no
 longer exists. The worker compares the kernel wake time with the last
@@ -194,7 +197,9 @@ entry before acting on the missing old one.
 
 The guard records an outstanding internal recovery before attempting to
 enable the panel. A successful call still requires active-panel verification.
-A closed lid leaves recovery pending. The next guard or watcher can finish it if the first process exits. A reconnected saved monitor
+If the lid closes mid-recovery, the guard stops retrying and keeps the
+request for the next wake. The next guard or watcher can finish it even
+if the first process exits. A reconnected saved monitor
 must have both a verified live physical link and an active matching screen to
 satisfy pending recovery on its own.
 
