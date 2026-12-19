@@ -56,6 +56,21 @@ fn view_is_current() -> bool {
     same_wake(VIEW_SINCE.load(Ordering::Acquire), wake_stamp())
 }
 
+// A missing main flag calls for refreshing the reader, but does not by
+// itself disprove a driven, physically verified external. A pre-wake row
+// cannot satisfy recovery even if it still has its old main flag.
+pub(super) fn observed_current_wake() -> bool {
+    matches!(view_issue(), Ok(None | Some(ViewIssue::MissingMain)))
+}
+
+pub(super) fn report_active_panel() {
+    if let Err(e) = request("panel-confirmed", BUILTIN_PROBE_TIMEOUT) {
+        log_event(&format!(
+            "guard: could not report independent panel observation: {e}"
+        ));
+    }
+}
+
 pub(super) fn client() -> bool {
     CLIENT.load(Ordering::Acquire)
 }
@@ -518,7 +533,7 @@ fn reconcile_add(serial: u32, entry: u64) -> AppResult<&'static str> {
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok("defer\n"),
         Err(e) => return Err(e.into()),
     };
-    if refresh_blocked()? {
+    if refresh_blocked()? || !view_is_current() {
         return Ok("defer\n");
     }
     if current_target_active(None, target)? {
@@ -555,6 +570,24 @@ fn reconcile_add(serial: u32, entry: u64) -> AppResult<&'static str> {
 fn handle(message: &str) -> AppResult<String> {
     match message.split_whitespace().collect::<Vec<_>>().as_slice() {
         ["ready"] => (),
+        ["view"] => {
+            if !view_is_current() {
+                return Ok("stale\n".into());
+            }
+            let layout = native_layout()?;
+            return Ok(if view_is_current() {
+                layout
+            } else {
+                "stale\n".into()
+            });
+        }
+        ["panel-confirmed"] => {
+            // The independent rescue probe succeeded. Never manufacture a
+            // positive row from it. Retire a reader that still disagrees.
+            if !builtin_display_active_in_process() {
+                VIEW_SINCE.store(0, Ordering::Release);
+            }
+        }
         ["physical-add", serial, entry] => {
             return Ok(reconcile_add(serial.parse()?, entry.parse()?)?.into());
         }
@@ -710,10 +743,13 @@ pub(super) fn subscribe(tx: mpsc::Sender<WatchEvent>) {
                 }
             }
             DISPLAY_GENERATION.fetch_add(1, Ordering::AcqRel);
+            // Give the supervisor time to bind the replacement socket before
+            // an immediate reconcile starts a separate emergency client.
+            thread::sleep(Duration::from_millis(250));
             if tx.send(WatchEvent::Reconcile).is_err() {
                 return;
             }
-            thread::sleep(Duration::from_secs(1));
+            thread::sleep(Duration::from_millis(750));
         }
     });
 }
@@ -869,6 +905,7 @@ fn verify_refresh(
 fn check_link_change(
     links: &mut LinkChanges,
     child: &mut std::process::Child,
+    last_replacement: &mut BTreeMap<ViewIssue, u64>,
     checks: &mut std::collections::VecDeque<Instant>,
     verbose: bool,
 ) -> AppResult<()> {
@@ -887,6 +924,11 @@ fn check_link_change(
             .any(|t| hardware_serial(t.serial_id.as_deref()) == Some(serial))
     };
     if links.observe(current, saved) {
+        // Wake recovery may just have independently verified the panel and
+        // invalidated this worker. Recheck the loss with its replacement.
+        if matches!(retire_stale_reader(child, last_replacement), Ok(true)) {
+            return Ok(());
+        }
         // Do not wait 30 seconds for the full guard when CG missed REMOVE.
         // The normal rescue decision still checks the lid and other outputs.
         run_internal_guard_once("physical-loss", ActionMode::Execute, verbose)?;
@@ -917,10 +959,10 @@ fn check_link_change(
                 if Instant::now() < at || !verify_refresh(added, child)? {
                     continue;
                 }
+                links.pending.remove(&added);
                 if child.try_wait()?.is_some() {
                     break;
                 }
-                links.pending.remove(&added);
             }
         }
     }
@@ -934,6 +976,74 @@ fn link_checks(now: Instant) -> std::collections::VecDeque<Instant> {
     [0, 350, 1_200, 2_500, 4_500, 7_500]
         .map(|ms| now + Duration::from_millis(ms))
         .into()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ViewIssue {
+    Stale,
+    MissingMain,
+}
+
+fn classify_view(reply: &str) -> AppResult<Option<ViewIssue>> {
+    if reply == "stale\n" {
+        return Ok(Some(ViewIssue::Stale));
+    }
+    let (_, rows) = parse_layout(reply)?;
+    if rows
+        .iter()
+        .any(|r| !r.display.is_internal() && r.active && !r.asleep)
+        && !rows
+            .iter()
+            .any(|r| r.display.is_main || r.display.is_internal())
+    {
+        Ok(Some(ViewIssue::MissingMain))
+    } else {
+        Ok(None)
+    }
+}
+
+fn view_issue() -> AppResult<Option<ViewIssue>> {
+    classify_view(&request("view", BUILTIN_PROBE_TIMEOUT)?)
+}
+
+// A healthy socket is not evidence of a complete desktop. Check independently
+// of ADD: the saved monitor can already be present, even on the same link.
+// A bad wake clock or a persistently incomplete desktop must not cause a
+// worker restart loop. A new wake permits a fresh attempt.
+fn retire_stale_reader(
+    child: &mut std::process::Child,
+    last: &mut BTreeMap<ViewIssue, u64>,
+) -> AppResult<bool> {
+    let Some(wake) = wake_stamp() else {
+        return Ok(false);
+    };
+    let Some(issue) = view_issue()? else {
+        last.clear();
+        return Ok(false);
+    };
+    if last.get(&issue) == Some(&wake) || read_clamshell_state(false) != ClamshellState::Open {
+        return Ok(false);
+    }
+    // A late completed callback can make the existing worker usable.
+    thread::sleep(Duration::from_millis(250));
+    let _lock = match try_lock_display_mutation() {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if wake_stamp() != Some(wake)
+        || read_clamshell_state(false) != ClamshellState::Open
+        || view_issue()? != Some(issue)
+    {
+        return Ok(false);
+    }
+    log_event(&format!(
+        "guard: replacing screen worker after repeated {issue:?} view, wake={wake}"
+    ));
+    child.kill()?;
+    child.wait()?;
+    last.insert(issue, wake);
+    Ok(true)
 }
 
 fn supervise_worker(verbose: bool) -> AppResult<()> {
@@ -950,6 +1060,14 @@ fn supervise_worker(verbose: bool) -> AppResult<()> {
         })
         .ok();
     CLIENT.store(true, Ordering::Release);
+    let mut last_replacement = BTreeMap::new();
+    // Do not absorb an ADD that arrived during a reader replacement into
+    // the new worker's baseline. Only completed checks leave the queue.
+    let mut links = LinkChanges {
+        observed: physical_link::activity_hint().unwrap_or_default(),
+        pending: BTreeMap::new(),
+    };
+    let mut checks = std::collections::VecDeque::<Instant>::new();
     loop {
         // Rebinding discards any writes queued for a previous worker.
         let socket = OwnedFd::from(bind()?);
@@ -959,11 +1077,6 @@ fn supervise_worker(verbose: bool) -> AppResult<()> {
             child.id(),
             interval.as_secs()
         ));
-        let mut links = LinkChanges {
-            observed: physical_link::activity_hint().unwrap_or_default(),
-            pending: BTreeMap::new(),
-        };
-        let mut checks = std::collections::VecDeque::<Instant>::new();
         let mut ready = false;
         loop {
             let started = Instant::now();
@@ -973,6 +1086,11 @@ fn supervise_worker(verbose: bool) -> AppResult<()> {
                 break;
             }
             ready = true;
+            match retire_stale_reader(&mut child, &mut last_replacement) {
+                Ok(true) => break,
+                Err(e) => log_event(&format!("guard: could not verify screen view: {e}")),
+                Ok(false) => {}
+            }
             if let Err(e) = periodic_guard::run(verbose) {
                 log_event(&format!("guard: periodic recovery failed: {e}"));
             }
@@ -980,7 +1098,13 @@ fn supervise_worker(verbose: bool) -> AppResult<()> {
                 break;
             }
             // Also notice a missed notification at the existing guard tick.
-            if let Err(e) = check_link_change(&mut links, &mut child, &mut checks, verbose) {
+            if let Err(e) = check_link_change(
+                &mut links,
+                &mut child,
+                &mut last_replacement,
+                &mut checks,
+                verbose,
+            ) {
                 log_event(&format!("guard: physical change: {e}"));
             }
             while started.elapsed() < interval {
@@ -990,8 +1114,19 @@ fn supervise_worker(verbose: bool) -> AppResult<()> {
                 let now = Instant::now();
                 if checks.front().is_some_and(|&when| when <= now) {
                     checks.retain(|&when| when > now);
-                    if let Err(e) = check_link_change(&mut links, &mut child, &mut checks, verbose)
-                    {
+                    if matches!(
+                        retire_stale_reader(&mut child, &mut last_replacement),
+                        Ok(true)
+                    ) {
+                        break;
+                    }
+                    if let Err(e) = check_link_change(
+                        &mut links,
+                        &mut child,
+                        &mut last_replacement,
+                        &mut checks,
+                        verbose,
+                    ) {
                         log_event(&format!("guard: physical change: {e}"));
                     }
                     continue;
@@ -1005,7 +1140,10 @@ fn supervise_worker(verbose: bool) -> AppResult<()> {
                 }
                 if let Some((events, _)) = &power {
                     match events.recv_timeout(delay) {
-                        Ok(PowerEvent::SystemHasPoweredOn) => break,
+                        Ok(PowerEvent::SystemHasPoweredOn) => {
+                            checks = link_checks(Instant::now());
+                            break;
+                        }
                         Ok(PowerEvent::TransportChanged) => {
                             if checks.is_empty() {
                                 log_event("guard: physical display notification");
@@ -1117,6 +1255,45 @@ mod tests {
         assert!(!same_wake(11, None));
         assert!(!same_wake(0, None));
         assert!(!same_wake(0, Some(0)));
+    }
+
+    #[test]
+    fn a_saved_active_external_cannot_hide_an_incomplete_wake_view() {
+        assert_eq!(classify_view("stale\n").unwrap(), Some(ViewIssue::Stale));
+        let missing_panel = format!("12\n{EXTERNAL}\n");
+        assert_eq!(
+            classify_view(&missing_panel).unwrap(),
+            Some(ViewIssue::MissingMain)
+        );
+        let complete = format!("{missing_panel}{PANEL}\n");
+        assert_eq!(classify_view(&complete).unwrap(), None);
+        let layout = ParsedDisplayplacer {
+            displays: parse_layout(&complete)
+                .unwrap()
+                .1
+                .into_iter()
+                .map(|r| r.display)
+                .collect(),
+            raw: String::new(),
+            restore_command: None,
+        };
+        assert_eq!(
+            auto_watch_action_for_state(&layout, true, false),
+            AutoWatchAction::DisabledInternal
+        );
+        assert!(classify_view("12\nmalformed\n").is_err());
+    }
+
+    #[test]
+    fn healthy_external_only_sleep_and_screenless_recovery_do_not_restart_the_reader() {
+        for body in [
+            "7\n5 false true false true false 2560x1440 abc s42\n",
+            "7\n5 false true false false true 2560x1440 abc s42\n",
+            "7\n5 false false false false false 2560x1440 abc s42\n",
+            "7\n",
+        ] {
+            assert_eq!(classify_view(body).unwrap(), None);
+        }
     }
 
     #[test]

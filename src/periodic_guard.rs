@@ -205,6 +205,9 @@ pub(super) fn verified_active_saved_target(targets: &[MonitorTarget]) -> bool {
     let Some(link) = read_link(targets) else {
         return false;
     };
+    if super::screens::client() && !super::screens::observed_current_wake() {
+        return false;
+    }
     let parsed = match load_displayplacer_with_timeout(BUILTIN_PROBE_TIMEOUT) {
         Ok(parsed) => parsed,
         Err(error) => {

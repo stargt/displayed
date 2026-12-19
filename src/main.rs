@@ -623,7 +623,9 @@ fn run() -> AppResult<()> {
             if online_display_ids().contains(&id) && !display_is_builtin(id) {
                 return Err(format!("display {id} now belongs to an online external").into());
             }
-            set_native_display_enabled(id, true, ActionMode::Execute, false)?;
+            if !builtin_display_active_in_process() {
+                set_native_display_enabled(id, true, ActionMode::Execute, false)?;
+            }
         }
         "install-guard" => install_guard(args.collect())?,
         "uninstall-guard" => uninstall_guard(args.collect())?,
@@ -1926,6 +1928,14 @@ fn enable_internal_with_retry(
                 Err(error) => last_error = Some(error.to_string()),
             }
         }
+        // A rejected enable can mean the panel was already active. Check
+        // once before repeating the same writes through a suspect reader.
+        if attempt == 1 && attempts > 1 && screens::client() {
+            check_recovery_lid()?;
+            if independently_confirm_panel() {
+                return Ok(());
+            }
+        }
     }
 
     Err(last_error
@@ -2553,6 +2563,18 @@ fn handled_prior_restore(reason: &str, mode: ActionMode, verbose: bool) -> AppRe
 }
 
 fn run_wake_recovery_once(reason: &str, mode: ActionMode, verbose: bool) -> AppResult<()> {
+    // The resident guard receives the same wake and can replace a stale
+    // reader. Give it first use of the writer lock. If it missed the event
+    // the watcher still handles the outstanding request after the grace period.
+    if reason == "system-has-powered-on" && screens::client() && pending_wake_restore()?.is_some() {
+        let deadline = Instant::now() + WAKE_BUILTIN_GRACE_PERIOD;
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(100));
+            if pending_wake_restore()?.is_none() {
+                return Ok(());
+            }
+        }
+    }
     if handled_prior_restore(reason, mode, verbose)? {
         return Ok(());
     }
@@ -2650,7 +2672,10 @@ fn run_wake_recovery_once(reason: &str, mode: ActionMode, verbose: bool) -> AppR
     }
 
     if mode == ActionMode::Execute {
-        if !builtin_display_active() {
+        // A completed restore already verified the panel, possibly with an
+        // independent probe because the worker missed the change. That same
+        // worker cannot overrule the result and restart recovery every tick.
+        if action != GuardAction::RestoreInternal && !builtin_display_active() {
             return Err("wake recovery completed without an active built-in display".into());
         }
         if aggressive_lid_recovery {
@@ -2695,15 +2720,12 @@ fn perform_verified_internal_restore(
             "restore-internal: display redetection failed: {error}; trying native enable"
         ));
     }
-    let native_error = enable_internal_with_retry(None, attempts, mode, verbose)
-        .err()
-        .map(|error| error.to_string());
-    if let Some(error) = native_error.as_deref() {
-        if verbose {
-            eprintln!("warning: native internal restore failed: {error}");
-        }
-    } else if mode == ActionMode::DryRun || builtin_display_active() {
+    // The retry path returns success only after verification (or a dry run).
+    let Err(native_error) = enable_internal_with_retry(None, attempts, mode, verbose) else {
         return Ok(());
+    };
+    if verbose {
+        eprintln!("warning: native internal restore failed: {native_error}");
     }
 
     // The worker may be wedged or have missed a change. Keep the independent
@@ -2711,15 +2733,12 @@ fn perform_verified_internal_restore(
     check_recovery_lid()?;
     if screens::client() {
         log_event("emergency fallback: native restore unverified, checking independent state");
-        if independent_builtin_active() {
+        if independently_confirm_panel() {
             return Ok(());
         }
     }
     let parsed = independent_layout(Duration::from_secs(2)).map_err(|error| {
-        format!(
-            "could not verify internal restore after native result {}: {error}",
-            native_error.as_deref().unwrap_or("ok")
-        )
+        format!("could not verify internal restore after native result {native_error}: {error}")
     })?;
     if mode == ActionMode::Execute {
         remember_internal(&parsed);
@@ -2738,17 +2757,24 @@ fn perform_verified_internal_restore(
         return Ok(());
     }
     if wait_for_builtin_active(INTERNAL_RESTORE_VERIFY_TIMEOUT)
-        || (screens::client() && independent_builtin_active())
+        || (screens::client() && independently_confirm_panel())
     {
         return Ok(());
     }
 
     Err(format!(
-        "internal restore did not produce an active built-in display (native: {}; displayplacer: {})",
-        native_error.as_deref().unwrap_or("ok but inactive"),
+        "internal restore did not produce an active built-in display (native: {native_error}; displayplacer: {})",
         fallback_error.as_deref().unwrap_or("ok but inactive")
     )
     .into())
+}
+
+fn independently_confirm_panel() -> bool {
+    if !independent_builtin_active() {
+        return false;
+    }
+    screens::report_active_panel();
+    true
 }
 
 // A failed identity lookup cannot prove a disconnect. Allow one same-pass recheck if

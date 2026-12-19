@@ -183,12 +183,19 @@ It replaces the worker only if the same trained link is still present,
 the internal panel is active and recovery is clear. The watcher must verify
 the active external screen and its physical link before turning the panel off.
 
-A missed unplug during sleep can leave CoreGraphics reporting a screen that no
-longer exists. The worker compares the kernel wake time with the last
-configuration it observed. Until a completed reconfiguration arrives, a
-pre-wake built-in row cannot suppress recovery. The guard checks the physical
-link independently of the desktop. If evidence is unavailable, it keeps
-the built-in on or attempts to enable it.
+A missed display notification during sleep can leave CoreGraphics reporting
+the old desktop. The worker compares the kernel wake time with the last
+configuration it observed. A pre-wake panel cannot suppress recovery, and
+its omission from that view does not prove the panel is off.
+
+With the lid open, the supervisor rechecks a stale view or an active
+external-only list with no main display, even without a new cable event.
+If the problem persists under the display lock, it replaces the reader
+once for that condition until the view recovers or the Mac wakes again.
+Pending connections survive the replacement. A missing main flag alone
+does not require enabling the panel when a saved monitor is verified active
+on its physical link. An independent check that confirms the internal panel
+is active completes recovery and flags a disagreeing reader for replacement.
 
 Restoring the built-in retires the previously verified physical link. A
 reconnected monitor can acquire a new registry entry as its link trains.
