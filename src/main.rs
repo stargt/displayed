@@ -2,6 +2,7 @@ mod automatic_off;
 mod periodic_guard;
 mod physical_link;
 mod raw_watch;
+mod screen_events;
 mod screens;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +33,7 @@ const TARGETS_FILE_NAME: &str = "targets";
 #[cfg(not(test))]
 const EVENT_LOG_FILE_NAME: &str = "displayed.log";
 const PENDING_INTERNAL_RECOVERY: &str = "pending-internal-recovery";
+const PANEL_OFF: &str = "guard-panel-off";
 const PENDING_WAKE_RESTORE_FILE_NAME: &str = "pending-wake-restore";
 const WAKE_AUTO_DISABLE_HOLD_FILE_NAME: &str = "wake-auto-disable-hold";
 const GUARD_LABEL: &str = "com.stargt.displayed.guard";
@@ -1889,7 +1891,15 @@ fn enable_internal_with_retry(
             log_event(&format!("restore-internal: cannot read remembered id: {error}; using live and fallback candidates"));
             None
         });
-        let candidates = internal_restore_candidates(explicit, live_builtin, remembered);
+        let mut candidates = internal_restore_candidates(explicit, live_builtin, remembered);
+        if explicit.is_none()
+            && let Ok(Some(body)) = read_support_file(PANEL_OFF)
+            && let Ok(off_id) = body.trim().parse::<u32>()
+            && off_id != 0
+            && !candidates.contains(&off_id)
+        {
+            candidates.insert(usize::from(live_builtin.is_some()), off_id);
+        }
         log_event(&format!(
             "restore-internal: attempt {attempt}/{attempts} candidates {candidates:?} (live={live_builtin:?} remembered={remembered:?})"
         ));
@@ -1932,7 +1942,7 @@ fn enable_internal_with_retry(
         // once before repeating the same writes through a suspect reader.
         if attempt == 1 && attempts > 1 && screens::client() {
             check_recovery_lid()?;
-            if independently_confirm_panel() {
+            if allow_rescue_step(RescueStep::Verify) && independently_confirm_panel() {
                 return Ok(());
             }
         }
@@ -1952,6 +1962,14 @@ fn native_recovery_call(arguments: &[&str], timeout: Duration, verbose: bool) ->
             Ok(()) => return Ok(()),
             Err(e) => {
                 check_recovery_lid()?;
+                let client = if arguments == ["redetect-displays"] {
+                    RescueStep::Detect
+                } else {
+                    RescueStep::Enable
+                };
+                if !allow_rescue_step(client) {
+                    return Err(e);
+                }
                 log_event(&format!(
                     "emergency fallback: {} failed on screen worker: {e}",
                     arguments[0]
@@ -2438,7 +2456,8 @@ impl SafetyCheck<'_> {
                     self.reason
                 ));
             }
-            let require_active = !self.lost.is_empty()
+            let require_active = panel_off_recorded()
+                || !self.lost.is_empty()
                 || (original_target == TargetPresence::Connected && target != original_target);
             let builtin = builtin_online && (!require_active || builtin_display_active());
             let presence = (external, builtin);
@@ -2699,7 +2718,13 @@ fn restore_internal_only_safety(mode: ActionMode, verbose: bool, attempts: u32) 
     let recover = || {
         periodic_guard::forget_pre_restore_link();
         automatic_off::invalidate_pending_off();
-        perform_verified_internal_restore(mode, verbose, attempts)
+        let attempts = if screens::client() && !allow_rescue_step(RescueStep::InitialBurst) {
+            1
+        } else {
+            attempts
+        };
+        perform_verified_internal_restore(mode, verbose, attempts)?;
+        remove_support_file(PANEL_OFF)
     };
     match support_file_path(PENDING_INTERNAL_RECOVERY) {
         Ok(path) => with_internal_recovery_intent(&path, recover),
@@ -2732,6 +2757,9 @@ fn perform_verified_internal_restore(
     // last-resort path usable even when the socket cannot answer at all.
     check_recovery_lid()?;
     if screens::client() {
+        if !allow_rescue_step(RescueStep::LastResort) {
+            return Err(native_error);
+        }
         log_event("emergency fallback: native restore unverified, checking independent state");
         if independently_confirm_panel() {
             return Ok(());
@@ -2773,7 +2801,11 @@ fn independently_confirm_panel() -> bool {
     if !independent_builtin_active() {
         return false;
     }
-    screens::report_active_panel();
+    // Replacing the reader cannot help indefinitely if every new reader
+    // still disagrees. Leave the replacement able to observe a late panel.
+    if allow_rescue_step(RescueStep::RefreshReader) {
+        screens::report_active_panel();
+    }
     true
 }
 
@@ -3595,12 +3627,9 @@ fn display_active(display_id: CGDirectDisplayID) -> bool {
 // a watcher's own cached state if verification fails.
 fn builtin_display_active() -> bool {
     if screens::client() {
-        match screens::builtin(true) {
-            Ok(id) => return id.is_some(),
-            Err(e) => log_event(&format!(
-                "emergency fallback: panel status unavailable: {e}"
-            )),
-        }
+        // A polling loop must not create a new WindowServer connection per
+        // miss. Independent verification belongs to the armed rescue path.
+        return screens::verified_panel().unwrap_or(false);
     }
     independent_builtin_active()
 }
@@ -4237,6 +4266,7 @@ unsafe extern "C" fn display_reconfiguration_callback(
     DISPLAY_GENERATION.fetch_add(1, Ordering::AcqRel);
     if flags & 1 == 0 {
         screens::note_view();
+        screens::observe_panel_change(display, flags);
     }
     automatic_off::observe_change(display, flags);
     let sender = unsafe { &*(user_info as *const mpsc::Sender<WatchEvent>) };
@@ -4919,21 +4949,100 @@ fn pending_internal_recovery() -> AppResult<bool> {
     Ok(support_file_path(PENDING_INTERNAL_RECOVERY)?.try_exists()?)
 }
 
+fn panel_off_recorded() -> bool {
+    screens::client()
+        && support_file_path(PANEL_OFF).map_or(true, |path| path.try_exists().unwrap_or(true))
+}
+
+fn arm_internal_recovery() -> AppResult<()> {
+    arm_recovery_at(&support_file_path(PENDING_INTERNAL_RECOVERY)?)?;
+    Ok(())
+}
+
+fn arm_recovery_at(path: &std::path::Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    Ok(())
+}
+
+// Keep independent rescue available if the worker blocks, but do not
+// create short-lived WindowServer clients on every retry of the same
+// failure. Both the guard and watcher use this same pending file. The
+// resident connection can always retry. Verification retires the file.
+#[derive(Clone, Copy)]
+enum RescueStep {
+    InitialBurst,
+    Detect,
+    Enable,
+    Verify,
+    LastResort,
+    RefreshReader,
+}
+
+fn claim_rescue_step(
+    path: &std::path::Path,
+    wake: Option<u64>,
+    step: RescueStep,
+) -> io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+    let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+    if let Err(e) = file.try_lock() {
+        let error = io::Error::from(e);
+        return if error.kind() == io::ErrorKind::WouldBlock {
+            Ok(false)
+        } else {
+            Err(error)
+        };
+    }
+    // The old empty marker is an unused budget. A failed clock read cannot
+    // reset an exhausted one. Keep the marker fixed-size across many wakes.
+    let mut data = [0u8; 9];
+    file.read_at(&mut data, 0)?;
+    if !take_rescue_step(&mut data, wake, step) {
+        return Ok(false);
+    }
+    file.write_all_at(&data, 0)?;
+    Ok(true)
+}
+
+fn take_rescue_step(data: &mut [u8; 9], wake: Option<u64>, step: RescueStep) -> bool {
+    if let Some(stamp) = wake
+        && data[..8] != stamp.to_le_bytes()
+    {
+        data[..8].copy_from_slice(&stamp.to_le_bytes());
+        data[8] = 0;
+    }
+    let bit = 1 << step as u8;
+    let available = data[8] & bit == 0;
+    data[8] |= bit;
+    available
+}
+
+fn allow_rescue_step(step: RescueStep) -> bool {
+    let wake = screens::wake_stamp();
+    if let Ok(path) = support_file_path(PENDING_INTERNAL_RECOVERY)
+        && let Ok(claimed) = claim_rescue_step(&path, wake, step)
+    {
+        return claimed;
+    }
+    // Even a full disk must leave a first escape route without turning
+    // every subsequent poll into a new WindowServer connection.
+    static LOCAL: std::sync::Mutex<[u8; 9]> = std::sync::Mutex::new([0; 9]);
+    let mut data = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
+    take_rescue_step(&mut data, wake, step)
+}
+
 fn with_internal_recovery_intent(
     path: &std::path::Path,
     verified_restore: impl FnOnce() -> AppResult<()>,
 ) -> AppResult<()> {
-    let arm = || -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
-        Ok(())
-    };
+    let arm = || arm_recovery_at(path);
     if let Err(error) = arm() {
         // A state directory failure must not prevent trying the native recovery itself.
         log_event(&format!(
@@ -4941,6 +5050,12 @@ fn with_internal_recovery_intent(
         ));
     }
     match verified_restore() {
+        Ok(()) if screens::client() && !screens::builtin(true).is_ok_and(|id| id.is_some()) => {
+            // The independent observation completed this attempt. Preserve
+            // its budget across reader replacement until both views agree.
+            log_event("safety: panel verified independently, awaiting resident confirmation");
+            Ok(())
+        }
         Ok(()) => remove_file_if_exists(path.into()),
         Err(error) => {
             // An overlapping emergency can finish while this attempt is running.
@@ -5102,6 +5217,9 @@ fn write_support_file(file_name: &str, body: &str) -> AppResult<()> {
     };
     let result = (|| -> io::Result<()> {
         file.write_all(body.as_bytes())?;
+        if file_name == PANEL_OFF {
+            file.sync_all()?;
+        }
         fs::rename(&tmp, &path)
     })();
     if result.is_err() {
@@ -5884,6 +6002,60 @@ displayplacer "id:ABC enabled:true"
         assert!(path.exists());
         with_internal_recovery_intent(&path, || {
             assert!(path.exists());
+            Ok(())
+        })
+        .unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_storage_failure_still_allows_one_escape_per_step_without_a_clock() {
+        let mut local = [0; 9];
+        assert!(take_rescue_step(&mut local, None, RescueStep::Enable));
+        assert!(!take_rescue_step(&mut local, None, RescueStep::Enable));
+        assert!(take_rescue_step(&mut local, None, RescueStep::Verify));
+        assert!(take_rescue_step(&mut local, Some(8), RescueStep::Enable));
+        assert!(!take_rescue_step(&mut local, None, RescueStep::Enable));
+        assert!(!take_rescue_step(&mut local, Some(8), RescueStep::Enable));
+    }
+
+    #[test]
+    fn repeated_recovery_cannot_fork_new_clients_until_a_new_wake_or_incident() {
+        let path = std::env::temp_dir().join(format!(
+            "displayed-rescue-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let claim = |wake, client| claim_rescue_step(&path, wake, client).unwrap();
+        arm_recovery_at(&path).unwrap();
+        for step in [
+            RescueStep::InitialBurst,
+            RescueStep::RefreshReader,
+            RescueStep::Detect,
+            RescueStep::Enable,
+            RescueStep::Verify,
+            RescueStep::LastResort,
+        ] {
+            assert!(claim(Some(10), step));
+            // The watcher, worker and supervisor can all re-arm this file.
+            arm_recovery_at(&path).unwrap();
+            assert!(!claim(Some(10), step));
+            assert!(!claim(None, step));
+        }
+        let _ = with_internal_recovery_intent(&path, || Err("still dark".into()));
+        for _ in 0..100 {
+            assert!(!claim(Some(10), RescueStep::Enable));
+            assert!(!claim(Some(10), RescueStep::Verify));
+        }
+        assert_eq!(path.metadata().unwrap().len(), 9);
+        assert!(claim(Some(11), RescueStep::Enable));
+        assert!(!claim(Some(11), RescueStep::Enable));
+        with_internal_recovery_intent(&path, || Ok(())).unwrap();
+        with_internal_recovery_intent(&path, || {
+            assert!(claim(Some(11), RescueStep::Enable));
             Ok(())
         })
         .unwrap();

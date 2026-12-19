@@ -164,7 +164,9 @@ verifies the external UUID, hardware serial and a live DisplayPort transport.
 A trained link must have hot-plug detect high, one sink, lanes and a link
 rate. A Thunderbolt link reporting an unknown role also needs an active CIO
 parent. A sleeping screen can keep its current layout with the same
-physical identity. Sleep alone never authorizes switching off the panel.
+physical identity, hot-plug detect high and one sink. A stale sleep flag
+cannot veto recovery after the cable loses that signal. Sleep alone never
+authorizes switching off the panel.
 When the console is locked, a matching connected sink with hot-plug detect
 high and a zero link rate can defer an unnecessary restore. A missing sink
 or an unacknowledged wake still requires recovery checks.
@@ -182,6 +184,11 @@ still fails to appear, the guard waits two seconds for a late notification.
 It replaces the worker only if the same trained link is still present,
 the internal panel is active and recovery is clear. The watcher must verify
 the active external screen and its physical link before turning the panel off.
+
+The worker listens on its own WindowServer event port when the necessary
+CoreGraphics functions are available. It processes up to 64 events at a
+time and holds automatic off while catching up. Physical and wake checks
+remain available if the event port cannot be registered.
 
 A missed display notification during sleep can leave CoreGraphics reporting
 the old desktop. The worker compares the kernel wake time with the last
@@ -201,6 +208,13 @@ Restoring the built-in retires the previously verified physical link. A
 reconnected monitor can acquire a new registry entry as its link trains.
 If macOS still drives that same screen, the guard briefly waits for the new
 entry before acting on the missing old one.
+
+Before disabling the built-in, the worker saves the panel ID in
+`guard-panel-off` and checks the displays and link again. A failed save
+blocks the disable. If the external goes away, a previously active panel
+row alone cannot establish recovery. The guard checks for activation on
+the current desktop or obtains independent confirmation. If the lid closes
+during the write, the recovery request survives until it can be checked.
 
 The guard records an outstanding internal recovery before attempting to
 enable the panel. A successful call still requires active-panel verification.
@@ -254,10 +268,18 @@ lid information can help detect a later unplug. It cannot skip verification.
 
 Short-lived display queries have left retained dead-name rights in
 WindowServer on the affected Mac. Routine checks through the shared
-worker avoid launching those clients. A worker crash or replacement,
-standalone operation, an explicit `snapshot` and emergency verification
-can still create separate connections. Check the worker's task-name right
-and actual panel recovery separately from the system-wide port count.
+worker avoid launching those clients. During an unresolved rescue the
+guard and watcher share a record in `pending-internal-recovery`. While
+that file is writable they can each use the same resident connection for
+retries, but together can trigger each independent rescue stage only once
+per wake. An independent success leaves the same limits in place until
+the resident connection confirms a usable screen. If the file is
+unwritable, each process keeps its own limit until the next wake.
+
+A worker crash or replacement, standalone operation, an explicit
+`snapshot` and emergency verification can still create separate
+connections. Check the worker's task-name right and actual panel
+recovery separately from the system-wide port count.
 Existing dead-names are outside this program's control.
 
 The plist bakes a `PATH` into `EnvironmentVariables` covering Homebrew

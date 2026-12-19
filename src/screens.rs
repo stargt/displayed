@@ -16,8 +16,19 @@ static CLIENT: AtomicBool = AtomicBool::new(false);
 // with no callback changes the kernel wake time. A completed display change
 // or a new worker establishes a new CG view. Begin notifications do not.
 static VIEW_SINCE: AtomicU64 = AtomicU64::new(0);
+// A worker can retain an old positive panel row across a missed unplug.
+// After an off, require an activation edge as well as a current active row.
+static PANEL_ACTIVATED: AtomicU32 = AtomicU32::new(0);
 
-fn wake_stamp() -> Option<u64> {
+pub(super) fn observe_panel_change(id: u32, flags: u32) {
+    if flags & (K_CG_DISPLAY_REMOVE_FLAG | K_CG_DISPLAY_DISABLED_FLAG) != 0 {
+        let _ = PANEL_ACTIVATED.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire);
+    } else if flags & (K_CG_DISPLAY_ENABLED_FLAG | K_CG_DISPLAY_ADD_FLAG) != 0 {
+        PANEL_ACTIVATED.store(id, Ordering::Release);
+    }
+}
+
+pub(super) fn wake_stamp() -> Option<u64> {
     let mut value = libc::timeval {
         tv_sec: 0,
         tv_usec: 0,
@@ -44,7 +55,11 @@ fn wake_stamp() -> Option<u64> {
 
 pub(super) fn note_view() {
     if let Some(stamp) = wake_stamp() {
-        VIEW_SINCE.store(stamp.saturating_add(1), Ordering::Release);
+        let view = stamp.saturating_add(1);
+        if VIEW_SINCE.load(Ordering::Acquire) != view {
+            PANEL_ACTIVATED.store(0, Ordering::Release);
+        }
+        VIEW_SINCE.store(view, Ordering::Release);
     }
 }
 
@@ -297,6 +312,28 @@ pub(super) fn builtin(active: bool) -> AppResult<Option<u32>> {
         .and_then(|r| r.display.contextual_display_id()))
 }
 
+pub(super) fn verified_panel() -> AppResult<bool> {
+    if !panel_off_recorded() {
+        return Ok(builtin(true)?.is_some());
+    }
+    Ok(request("panel-active", BUILTIN_PROBE_TIMEOUT)? == "yes\n")
+}
+
+fn enable_panel(id: u32) -> AppResult<()> {
+    let absent = view_is_current()
+        && query_online_display_ids().is_ok_and(|ids| {
+            !ids.into_iter()
+                .any(|display| display_is_builtin(display) && display_active_in_process(display))
+        });
+    set_native_display_enabled(id, true, ActionMode::Execute, false)?;
+    if absent {
+        // Some drivers omit ENABLE. A transition from absent to active
+        // after a successful enable also counts, for this exact panel only.
+        PANEL_ACTIVATED.store(id, Ordering::Release);
+    }
+    Ok(())
+}
+
 pub(super) fn presence(
     targets: Option<&[MonitorTarget]>,
     lost: &[u32],
@@ -395,7 +432,10 @@ fn corroborated(row: &Row, ports: Option<&[physical_link::Port]>, allow_sleep: b
             ports.iter().any(|p| {
                 p.serial == serial
                     && ((row.active && p.trained_source())
-                        || (allow_sleep && (row.asleep || (standby_sink(p, serial) && locked()))))
+                        || (allow_sleep
+                            && p.high
+                            && p.sinks == 1
+                            && (row.asleep || (standby_sink(p, serial) && locked()))))
             })
         })
 }
@@ -474,36 +514,50 @@ fn commit_off(generation: u32, id: u32, issued: u64) -> AppResult<()> {
     let link = || periodic_guard::read_link(std::slice::from_ref(target));
     let before = link().ok_or("no trained physical transport")?;
     let builtin = current_builtin_display_id().ok_or("no online internal display")?;
-    if builtin == id
-        || !view_is_current()
-        || !current_target_active(Some(id), target)?
-        || pending_internal_recovery()?
-        || pending_wake_restore()?.is_some()
-        || read_clamshell_state(false) != ClamshellState::Open
-        || link().as_ref() != Some(&before)
-        || unix_timestamp()?
-            .checked_sub(issued)
-            .is_none_or(|age| age > 2)
-        || DISPLAY_GENERATION.load(Ordering::Acquire) != generation
-    {
-        return Err("automatic off invalidated".into());
-    }
+    let check = || -> AppResult<()> {
+        if builtin == id
+            || screen_events::backlogged()
+            || !view_is_current()
+            || !display_active_in_process(builtin)
+            || !current_target_active(Some(id), target)?
+            || unsafe { CGDisplayIsAsleep(id) != 0 }
+            || pending_internal_recovery()?
+            || pending_wake_restore()?.is_some()
+            || read_clamshell_state(false) != ClamshellState::Open
+            || link().as_ref() != Some(&before)
+            || unix_timestamp()?
+                .checked_sub(issued)
+                .is_none_or(|age| age > 2)
+            || DISPLAY_GENERATION.load(Ordering::Acquire) != generation
+        {
+            return Err("automatic off invalidated".into());
+        }
+        Ok(())
+    };
+    check()?;
+    // A crash after the native write must leave enough information to
+    // recover even if neither a REMOVE nor a sleep notification arrives.
+    write_support_file(PANEL_OFF, &builtin.to_string())?;
+    check()?;
+    PANEL_ACTIVATED.store(0, Ordering::Release);
     let result = set_native_display_enabled(builtin, false, ActionMode::Execute, false);
     // A watcher may die or time out while the server is applying the change.
     // Do not rely exclusively on that watcher to undo a raced disconnect.
-    if (!current_target_active(Some(id), target).unwrap_or(false)
+    if !current_target_active(Some(id), target).unwrap_or(false)
         || link().as_ref() != Some(&before)
         || !matches!(pending_internal_recovery(), Ok(false))
-        || !matches!(pending_wake_restore(), Ok(None)))
-        && read_clamshell_state(false) != ClamshellState::Closed
+        || !matches!(pending_wake_restore(), Ok(None))
+        || !view_is_current()
     {
         mark_external_loss_auto_disable_hold();
         // An unwritable state file must never prevent the undo.
-        if let Err(error) = write_support_file(PENDING_INTERNAL_RECOVERY, "") {
+        if let Err(error) = arm_internal_recovery() {
             log_event(&format!("safety: could not arm worker recovery: {error}"));
         }
         automatic_off::invalidate_pending_off();
-        set_native_display_enabled(builtin, true, ActionMode::Execute, false)?;
+        if read_clamshell_state(false) != ClamshellState::Closed {
+            enable_panel(builtin)?;
+        }
         return Err("external lost during configuration".into());
     }
     result
@@ -570,6 +624,15 @@ fn reconcile_add(serial: u32, entry: u64) -> AppResult<&'static str> {
 fn handle(message: &str) -> AppResult<String> {
     match message.split_whitespace().collect::<Vec<_>>().as_slice() {
         ["ready"] => (),
+        ["panel-active"] => {
+            let active = current_builtin_display_id().is_some_and(|id| {
+                id != 0
+                    && id == PANEL_ACTIVATED.load(Ordering::Acquire)
+                    && display_active_in_process(id)
+                    && view_is_current()
+            });
+            return Ok(if active { "yes\n" } else { "no\n" }.into());
+        }
         ["view"] => {
             if !view_is_current() {
                 return Ok("stale\n".into());
@@ -627,7 +690,7 @@ fn handle(message: &str) -> AppResult<String> {
             if id == 0 || (query_online_display_ids()?.contains(&id) && !display_is_builtin(id)) {
                 return Err("refusing external recovery ID".into());
             }
-            set_native_display_enabled(id, true, ActionMode::Execute, false)?;
+            enable_panel(id)?;
         }
         ["off", generation, id, issued] => {
             commit_off(generation.parse()?, id.parse()?, issued.parse()?)?
@@ -650,6 +713,11 @@ pub(super) fn serve() -> AppResult<()> {
     let registration = register_display_reconfiguration_callback(tx);
     if !registration.registered {
         return Err("could not monitor display reconfiguration".into());
+    }
+    if screen_events::install() {
+        log_event("screen worker: listening for WindowServer display notifications");
+    } else {
+        log_event("screen worker: event port unavailable, retaining physical and wake checks");
     }
     let clients = Arc::new(Mutex::new(Vec::<UnixStream>::new()));
     let subscribers = Arc::clone(&clients);
@@ -815,7 +883,7 @@ pub(super) fn supervise(verbose: bool) -> AppResult<()> {
     // The pending path requires an active panel or a trained, verified target.
     automatic_off::invalidate_pending_off();
     mark_external_loss_auto_disable_hold();
-    if let Err(error) = write_support_file(PENDING_INTERNAL_RECOVERY, "") {
+    if let Err(error) = arm_internal_recovery() {
         log_event(&format!("safety: could not persist worker loss: {error}"));
         if read_clamshell_state(verbose) != ClamshellState::Closed && !builtin_display_active() {
             return restore_internal_only_safety(
@@ -1169,7 +1237,7 @@ fn supervise_worker(verbose: bool) -> AppResult<()> {
         log_event("guard: screen worker lost, checking recovery after replacement");
         automatic_off::invalidate_pending_off();
         periodic_guard::forget_pre_restore_link();
-        let _ = write_support_file(PENDING_INTERNAL_RECOVERY, "");
+        let _ = arm_internal_recovery();
     }
 }
 
@@ -1255,6 +1323,20 @@ mod tests {
         assert!(!same_wake(11, None));
         assert!(!same_wake(0, None));
         assert!(!same_wake(0, Some(0)));
+    }
+
+    #[test]
+    fn activation_evidence_is_for_one_panel_and_ends_at_disable_or_wake() {
+        note_view();
+        observe_panel_change(1, K_CG_DISPLAY_ENABLED_FLAG);
+        observe_panel_change(5, K_CG_DISPLAY_REMOVE_FLAG);
+        assert_eq!(PANEL_ACTIVATED.load(Ordering::Acquire), 1);
+        observe_panel_change(1, K_CG_DISPLAY_DISABLED_FLAG | K_CG_DISPLAY_ADD_FLAG);
+        assert_eq!(PANEL_ACTIVATED.load(Ordering::Acquire), 0);
+        observe_panel_change(1, K_CG_DISPLAY_ADD_FLAG);
+        VIEW_SINCE.store(0, Ordering::Release);
+        note_view();
+        assert_eq!(PANEL_ACTIVATED.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -1357,6 +1439,19 @@ mod tests {
         assert!(!corroborated(row, Some(&[idle]), true));
         row.asleep = true;
         assert!(corroborated(row, Some(&[idle]), true));
+        assert!(!corroborated(
+            row,
+            Some(&[physical_link::Port {
+                high: false,
+                ..idle
+            }]),
+            true
+        ));
+        assert!(!corroborated(
+            row,
+            Some(&[physical_link::Port { sinks: 0, ..idle }]),
+            true
+        ));
         assert!(!corroborated(row, Some(&[idle]), false));
     }
 
